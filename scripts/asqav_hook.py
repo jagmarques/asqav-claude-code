@@ -46,6 +46,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -102,6 +103,7 @@ def open_private(path: str, *, append: bool = False):
     a no-op on Windows, which has no POSIX permission bits.
     """
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     return os.fdopen(fd, "a" if append else "w", encoding="utf-8")
 
@@ -413,6 +415,12 @@ def _base_sha_from_records(records: list[dict[str, Any]]) -> str | None:
 
 def api_base() -> str:
     base = (os.environ.get("ASQAV_API_URL") or DEFAULT_API_URL).rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise ValueError(
+            f"ASQAV_API_URL must use https (http only for loopback): {base!r}"
+        )
     if not base.endswith("/api/v1"):
         base = f"{base}/api/v1"
     return base
@@ -420,7 +428,7 @@ def api_base() -> str:
 
 def sign_via_https(body: dict[str, Any], *, api_key: str, agent_id: str) -> dict[str, Any]:
     """Raw HTTPS fallback when the asqav SDK is not installed (stdlib only)."""
-    url = f"{api_base()}/agents/{agent_id}/sign"
+    url = f"{api_base()}/agents/{urllib.parse.quote(agent_id, safe='')}/sign"
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
