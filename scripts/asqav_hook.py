@@ -46,6 +46,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -88,9 +89,18 @@ def buffer_dir() -> str:
     base = os.environ.get("ASQAV_BUFFER_DIR") or os.path.join(
         tempfile.gettempdir(), "asqav-claude-code"
     )
-    os.makedirs(base, mode=0o700, exist_ok=True)
+    if not os.path.lexists(base):
+        os.makedirs(base, mode=0o700, exist_ok=True)
     if os.name == "posix":
-        os.chmod(base, 0o700)
+        # Refuse a symlinked buffer dir instead of chmodding/creating
+        # through it: in a shared temp dir a link could redirect the
+        # buffer into another user's writable directory.
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(base, flags)
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
     return base
 
 
@@ -101,8 +111,20 @@ def open_private(path: str, *, append: bool = False):
     file is never observable with broader permissions. The mode argument is
     a no-op on Windows, which has no POSIX permission bits.
     """
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
-    fd = os.open(path, flags, 0o600)
+    # O_NOFOLLOW: a planted link at ``path`` is refused, never written
+    # through. O_EXCL on the create path so creation cannot race an
+    # existing file; a pre-existing regular file is reopened with
+    # O_TRUNC under the same O_NOFOLLOW guard.
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if append:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
+    else:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        except FileExistsError:
+            fd = os.open(path, os.O_WRONLY | os.O_TRUNC | nofollow, 0o600)
+    if os.name == "posix":
+        os.fchmod(fd, 0o600)
     return os.fdopen(fd, "a" if append else "w", encoding="utf-8")
 
 
@@ -121,7 +143,8 @@ def load_records(session_id: str) -> list[dict[str, Any]]:
     if not os.path.exists(path):
         return []
     records: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8") as fh:
+    read_fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(read_fd, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -412,7 +435,15 @@ def _base_sha_from_records(records: list[dict[str, Any]]) -> str | None:
 
 
 def api_base() -> str:
-    base = (os.environ.get("ASQAV_API_URL") or DEFAULT_API_URL).rstrip("/")
+    raw = os.environ.get("ASQAV_API_URL") or DEFAULT_API_URL
+    parsed = urllib.parse.urlparse(raw)
+    # Fail closed: credentials must only ever go to an https endpoint.
+    # The hook's fail-open wrapper turns this into a warning, not a sign.
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError(f"ASQAV_API_URL must be an https URL, got: {raw!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("ASQAV_API_URL must not contain credentials")
+    base = raw.rstrip("/")
     if not base.endswith("/api/v1"):
         base = f"{base}/api/v1"
     return base
@@ -420,7 +451,7 @@ def api_base() -> str:
 
 def sign_via_https(body: dict[str, Any], *, api_key: str, agent_id: str) -> dict[str, Any]:
     """Raw HTTPS fallback when the asqav SDK is not installed (stdlib only)."""
-    url = f"{api_base()}/agents/{agent_id}/sign"
+    url = f"{api_base()}/agents/{urllib.parse.quote(agent_id, safe='')}/sign"
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),

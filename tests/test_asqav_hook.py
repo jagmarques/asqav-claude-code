@@ -332,6 +332,82 @@ def test_buffer_dir_reclaims_loose_permissions(tmp_path, monkeypatch):
     assert stat.S_IMODE(os.stat(loose).st_mode) == 0o700
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink/O_NOFOLLOW semantics")
+def test_buffer_dir_symlink_refused(tmp_path, monkeypatch):
+    """A symlinked buffer dir must be refused, never followed/chmodded through."""
+    target = tmp_path / "real-buffers"
+    target.mkdir()
+    link = tmp_path / "link-buffers"
+    link.symlink_to(target, target_is_directory=True)
+    before = stat.S_IMODE(os.stat(target).st_mode)
+    monkeypatch.setenv("ASQAV_BUFFER_DIR", str(link))
+    with pytest.raises(OSError):
+        asqav_hook.buffer_dir()
+    # The refusal must not chmod or create files through the link.
+    assert stat.S_IMODE(os.stat(target).st_mode) == before
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink/O_NOFOLLOW semantics")
+def test_buffer_file_symlink_refused(tmp_path, monkeypatch):
+    """A symlinked session buffer file must be refused; its target stays untouched."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
+    asqav_hook.buffer_dir()
+    link = tmp_path / "buffers" / "session_evil.jsonl"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):
+        asqav_hook.append_record("evil", {"event": "post"})
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_api_base_rejects_non_https(monkeypatch):
+    """ASQAV_API_URL must be an https URL with a host; anything else fails closed."""
+    for bad in ("http://api.asqav.com", "http://127.0.0.1:1", "not-a-url", "ftp://api.asqav.com", "https://"):
+        monkeypatch.setenv("ASQAV_API_URL", bad)
+        with pytest.raises(ValueError):
+            asqav_hook.api_base()
+    monkeypatch.setenv("ASQAV_API_URL", "https://api.asqav.com")
+    assert asqav_hook.api_base() == "https://api.asqav.com/api/v1"
+    monkeypatch.setenv("ASQAV_API_URL", "https://api.asqav.com/api/v1/")
+    assert asqav_hook.api_base() == "https://api.asqav.com/api/v1"
+
+
+def test_sign_via_https_quotes_agent_id(monkeypatch):
+    """agent_id lands in the URL path as one quoted segment (no raw slash/space)."""
+    import urllib.request as _urlreq
+
+    monkeypatch.setenv("ASQAV_API_URL", "https://api.asqav.com")
+    captured = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"signature_id": "sig_x"}'
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _Resp()
+
+    monkeypatch.setattr(_urlreq, "urlopen", fake_urlopen)
+    out = asqav_hook.sign_via_https({}, api_key="sk_test", agent_id="agt a/b?c")
+    assert out == {"signature_id": "sig_x"}
+    assert captured["url"] == "https://api.asqav.com/api/v1/agents/agt%20a%2Fb%3Fc/sign"
+
+
+def test_sign_via_https_refuses_http_api_url(monkeypatch):
+    """An http ASQAV_API_URL is refused before any request is attempted."""
+    monkeypatch.setenv("ASQAV_API_URL", "http://127.0.0.1:1")
+    with pytest.raises(ValueError):
+        asqav_hook.sign_via_https({}, api_key="sk_test", agent_id="agt_x")
+
+
 def test_broken_sdk_falls_back_to_https(monkeypatch, capsys):
     """A broken asqav module (AttributeError) must still sign via HTTPS."""
     import json as _json
