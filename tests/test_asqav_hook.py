@@ -456,3 +456,52 @@ def test_harness_env_selects_codex(monkeypatch):
     assert asqav_hook.harness()["tool"] == "codex"
     monkeypatch.delenv("ASQAV_HARNESS")
     assert asqav_hook.harness()["tool"] == "claude-code"
+
+
+def test_api_base_rejects_remote_http(monkeypatch):
+    monkeypatch.setenv("ASQAV_API_URL", "http://api.example.com")
+    with pytest.raises(ValueError, match="must use https"):
+        asqav_hook.api_base()
+
+
+def test_api_base_accepts_loopback_http(monkeypatch):
+    monkeypatch.setenv("ASQAV_API_URL", "http://127.0.0.1:8765")
+    assert asqav_hook.api_base() == "http://127.0.0.1:8765/api/v1"
+    monkeypatch.setenv("ASQAV_API_URL", "https://api.example.com")
+    assert asqav_hook.api_base() == "https://api.example.com/api/v1"
+
+
+def test_sign_via_https_quotes_agent_id(monkeypatch):
+    monkeypatch.setenv("ASQAV_API_URL", "https://api.example.com")
+    seen = {}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"] = req.full_url
+        return FakeResp()
+
+    monkeypatch.setattr(asqav_hook.urllib.request, "urlopen", fake_urlopen)
+    out = asqav_hook.sign_via_https({"x": 1}, api_key="sk", agent_id="a/b?c=d")
+    assert out == {"ok": True}
+    assert seen["url"] == "https://api.example.com/api/v1/agents/a%2Fb%3Fc%3Dd/sign"
+
+
+def test_open_private_refuses_symlink(tmp_path):
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("no O_NOFOLLOW")
+    target = tmp_path / "target.txt"
+    target.write_text("orig")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        asqav_hook.open_private(str(link))
+    assert target.read_text() == "orig"
