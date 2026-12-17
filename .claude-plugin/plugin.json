@@ -1,11 +1,11 @@
 {
   "name": "asqav",
-  "description": "Signed code_authorship receipts for Claude Code sessions: tamper-evident evidence of what your coding agent changed, for EU AI Act and SOC 2 audits.",
+  "description": "Retired 2026-11-10: a receipt signed on the user's machine over its own hooks is producer-asserted. The signed trail now comes from the asondy relay through asqav.",
   "version": "0.1.0",
   "author": {
     "name": "Asqav",
     "email": "info@asqav.com"
   },
   "homepage": "https://asqav.com",
-  "license": "MIT"
+  "license": "Elastic-2.0"
 }
