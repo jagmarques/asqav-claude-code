@@ -48,3 +48,13 @@ def test_problems_rejects_producer_asserted_notice():
     assert "strong" in found
     assert "AI Act" in found
     assert "Retired" in found
+
+
+def test_negctl_problems_flags_every_missing_notice_part():
+    # NEGCTL: plant a bad README and description, run them through the same problems() the real test asserts on.
+    found = problems("Plain readme.", "Sign sessions.")
+    assert found != []
+    assert "retired" in found
+    assert "asondy relay" in found
+    assert "producer-asserted" in found
+    assert "Retired" in found
