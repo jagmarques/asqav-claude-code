@@ -809,3 +809,105 @@ def test_claude_and_codex_side_by_side_both_install_orders(tmp_path, monkeypatch
         assert summary["uncovered_hook_events"] == []
         canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
         assert captured[tool]["change_digest"] == "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# NEGCTL: plant the bad identity or event, run it through the same code and
+# assertion the real tests use, and assert the opposite outcome directly.
+# ---------------------------------------------------------------------------
+
+
+def test_negctl_unknown_harness_name_never_reaches_the_signer(tmp_path, monkeypatch, capsys):
+    # NEGCTL: plant an unknown harness name (ASQAV_HARNESS=codx) and run the real Stop path
+    # the signing tests run; the signer must never be called, so no receipt can carry the
+    # claude-code label for a host that is not Claude Code.
+    repo = git_repo(tmp_path)
+    sid = "sess-negctl-unknown-1"
+    asqav_hook.append_record(sid, {"ts": 1.0, "event": "post", "command_sha256": "b" * 64, "program": "ls"})
+    signed = []
+
+    def fake_sign(body, *, api_key, agent_id):
+        signed.append(body)
+        return {"signature_id": "sig_NEGCTL", "verification_url": "https://asqav.com/verify/sig_NEGCTL"}
+
+    monkeypatch.setattr(asqav_hook, "sign_via_sdk", fake_sign)
+    monkeypatch.setattr(asqav_hook, "sign_via_https", fake_sign)
+    monkeypatch.setenv("ASQAV_API_KEY", "sk_test_fake")
+    monkeypatch.setenv("ASQAV_AGENT_ID", "agt_fake")
+    monkeypatch.setenv("ASQAV_HARNESS", "codx")
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py"])
+
+    asqav_hook.handle_stop({"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)})
+
+    captured = capsys.readouterr()
+    assert signed == []
+    assert "unknown harness" in captured.err and "codx" in captured.err
+    assert "signed code_authorship receipt" not in captured.out
+    base = asqav_hook.buffer_path(sid).replace(".jsonl", "")
+    assert not os.path.exists(base + ".summary.json")
+    assert not os.path.exists(base + ".receipt.json")
+
+
+def test_negctl_omitted_harness_value_is_never_labelled_claude_code(tmp_path):
+    # NEGCTL: plant a trailing --harness with no value while ASQAV_HARNESS=codex is set; the
+    # omitted value used to fall through to claude-code, so the Stop subprocess must warn
+    # and sign nothing rather than emit a claude-code receipt.
+    sid = "sess-negctl-omitted-1"
+    env = os.environ.copy()
+    env["ASQAV_HARNESS"] = "codex"
+    env.update({"ASQAV_API_KEY": "sk_test_fake", "ASQAV_AGENT_ID": "agt_fake", "ASQAV_API_URL": "http://127.0.0.1:1"})
+    post = {
+        "session_id": sid,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"},
+        "tool_response": {"success": True},
+        "cwd": str(tmp_path),
+    }
+    stop = {"session_id": sid, "hook_event_name": "Stop", "cwd": str(tmp_path)}
+
+    pre = subprocess.run(
+        [sys.executable, SCRIPT, "--harness"],
+        input=json.dumps(post).encode("utf-8"),
+        capture_output=True,
+        env=env,
+        timeout=60,
+    )
+    assert pre.returncode == 0
+    result = subprocess.run(
+        [sys.executable, SCRIPT, "--harness"],
+        input=json.dumps(stop).encode("utf-8"),
+        capture_output=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert result.returncode == 0
+    assert b"unknown harness" in result.stderr
+    assert b"signed code_authorship receipt" not in result.stdout
+    base = asqav_hook.buffer_path(sid).replace(".jsonl", "")
+    assert not os.path.exists(base + ".summary.json")
+    assert not os.path.exists(base + ".receipt.json")
+
+
+def test_negctl_uncovered_event_is_listed_and_covered_event_is_not(tmp_path):
+    # NEGCTL: plant one covered PostToolUse record next to one unrecognized Notification record;
+    # the same build_session_summary the coverage tests assert on must list only the
+    # unrecognized event and still count the covered call as a tool call.
+    sid = "sess-negctl-coverage-1"
+    run_hook(
+        {
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
+            "tool_response": {"success": True},
+            "cwd": str(tmp_path),
+        }
+    )
+    run_hook({"session_id": sid, "hook_event_name": "Notification", "message": "hello", "cwd": str(tmp_path)})
+
+    summary = asqav_hook.build_session_summary(sid, asqav_hook.load_records(sid))
+
+    assert summary["uncovered_hook_events"] == ["Notification"]
+    assert summary["tool_call_count"] == 1
