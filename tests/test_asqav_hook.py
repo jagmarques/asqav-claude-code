@@ -24,11 +24,13 @@ import asqav_hook  # noqa: E402
 @pytest.fixture(autouse=True)
 def isolated_buffer(tmp_path, monkeypatch):
     monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
+    monkeypatch.delenv("ASQAV_HARNESS", raising=False)
     yield
 
 
 def run_hook(event: dict, env_overrides: dict | None = None) -> subprocess.CompletedProcess:
     env = os.environ.copy()
+    env.pop("ASQAV_HARNESS", None)
     env.update(env_overrides or {})
     return subprocess.run(
         [sys.executable, SCRIPT],
@@ -106,7 +108,8 @@ def test_bash_records_hash_never_the_command_line(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_sign_request_matches_code_authorship_wire_surface(tmp_path):
+def test_sign_request_matches_code_authorship_wire_surface(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASQAV_HARNESS", "claude-code")
     repo = git_repo(tmp_path)
     sid = "sess-wire-1"
     records = [
@@ -136,6 +139,7 @@ def test_sign_request_matches_code_authorship_wire_surface(tmp_path):
     # authored_by must carry attestation_source so the model attribution is
     # never read as Asqav-verified.
     assert body["authored_by"]["attestation_source"] == "claude-code-hooks"
+    assert body["authored_by"]["attribution_status"] == "complete"
     assert body["change_class"] == "write"
     # change_digest is re-derivable from the canonical summary bytes
     canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode()
@@ -376,11 +380,13 @@ CODEX = ["--harness", "codex"]
 
 
 def run_codex_hook(event: dict) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env.pop("ASQAV_HARNESS", None)
     return subprocess.run(
         [sys.executable, SCRIPT, *CODEX],
         input=json.dumps(event).encode("utf-8"),
         capture_output=True,
-        env=os.environ.copy(),
+        env=env,
         timeout=60,
     )
 
@@ -455,7 +461,11 @@ def test_harness_env_selects_codex(monkeypatch):
     monkeypatch.setenv("ASQAV_HARNESS", "codex")
     assert asqav_hook.harness()["tool"] == "codex"
     monkeypatch.delenv("ASQAV_HARNESS")
-    assert asqav_hook.harness()["tool"] == "claude-code"
+    missing = asqav_hook.harness()
+    assert missing["tool"] == "unknown"
+    assert missing["attestation_source"] == "unknown-hooks"
+    assert missing["attribution_status"] == "incomplete"
+    assert missing["attribution_reason"] == "missing-harness-identity"
 
 
 def test_api_base_rejects_remote_http(monkeypatch):

@@ -3,8 +3,11 @@
 
 One script handles every hook event for both harnesses, which share the hook
 protocol. The harness pipes the hook event JSON on stdin; the script
-dispatches on ``hook_event_name``. Pass ``--harness codex`` (or set
-``ASQAV_HARNESS=codex``) when Codex runs it; Claude Code is the default.
+dispatches on ``hook_event_name``. Pass ``--harness claude-code`` or
+``--harness codex`` explicitly (or set the matching ``ASQAV_HARNESS``) when
+the harness runs it. Identity is never inferred from a tool name: a missing,
+conflicting, or unrecognized harness identity is recorded as explicitly
+unknown/incomplete rather than defaulted.
 
 - ``PreToolUse`` (Edit/Write/NotebookEdit, Codex ``apply_patch``): hash each
   touched file's pre-state.
@@ -17,9 +20,14 @@ dispatches on ``hook_event_name``. Pass ``--harness codex`` (or set
 Honest scope: the receipt binds what the hooks observed (file paths, content
 hashes, command hashes, the git HEAD before and after) plus the Asqav agent
 key. Everything is producer-asserted and recorded, never verified by Asqav.
-Model authorship is always sent under
-``authored_by.attestation_source="claude-code-hooks"`` so it can never be
-read as an Asqav-verified attribution.
+Model attribution is sent under the per-harness
+``authored_by.attestation_source`` (``claude-code-hooks`` for Claude Code,
+``codex-hooks`` for Codex) so it can never be read as an Asqav-verified
+attribution.
+
+Coverage gaps (denied calls, failed calls, other tool classes, unknown hook
+events) are recorded as sanitized metadata only: a gap kind plus a safe tool
+or event name, never raw payloads.
 
 Privacy: the buffer stores SHA-256 hashes, file paths, and the first token of
 Bash commands (the program name). It never stores file contents, full command
@@ -60,6 +68,7 @@ HARNESSES = {
     "claude-code": {"tool": "claude-code", "attestation_source": "claude-code-hooks"},
     "codex": {"tool": "codex", "attestation_source": "codex-hooks"},
 }
+UNKNOWN_HARNESS = {"tool": "unknown", "attestation_source": "unknown-hooks"}
 # The api.asqav.com edge rejects bare Python-urllib UAs (Cloudflare error
 # 1010), so identify with a real product token like the asqav SDK does.
 USER_AGENT = f"asqav-claude-code/{__version__} (+https://www.asqav.com)"
@@ -69,8 +78,45 @@ FILE_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 # Codex edits files through apply_patch and runs commands through its shell tools
 PATCH_TOOLS = {"apply_patch"}
 SHELL_TOOLS = {"Bash", "shell", "exec_command", "local_shell"}
+# Known hook events that produce no receipt action and are silently ignored.
+# Events missing from this set surface as coverage gaps until classified.
+IRRELEVANT_EVENTS = {
+    "SessionStart",
+    "SubagentStart",
+    "SubagentStop",
+    "UserPromptSubmit",
+    "UserPromptExpansion",
+    "Notification",
+    "MessageDisplay",
+    "PreCompact",
+    "PostCompact",
+    "Setup",
+    "StopFailure",
+    "Interrupt",
+    "TaskCreated",
+    "TaskCompleted",
+    "TeammateIdle",
+    "InstructionsLoaded",
+    "ConfigChange",
+    "CwdChanged",
+    "DirectoryAdded",
+    "FileChanged",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "PreModelSwitch",
+    "PostModelSwitch",
+    "Elicitation",
+    "ElicitationResult",
+    "PermissionRequest",
+}
+_NAME_SAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 _PATCH_PATH = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
 _SESSION_ID_SAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _safe_name(value: Any) -> str:
+    """Sanitize an untrusted tool or event name for gap metadata."""
+    return _NAME_SAFE.sub("_", str(value))[:64] if value else ""
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +162,13 @@ def buffer_path(session_id: str) -> str:
 def append_record(session_id: str, record: dict[str, Any]) -> None:
     with open_private(buffer_path(session_id), append=True) as fh:
         fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def append_gap(session_id: str, kind: str, **detail: Any) -> None:
+    """Record a coverage gap as sanitized metadata only, never raw payloads."""
+    record: dict[str, Any] = {"ts": time.time(), "event": "gap", "gap": kind}
+    record.update(detail)
+    append_record(session_id, record)
 
 
 def load_records(session_id: str) -> list[dict[str, Any]]:
@@ -188,12 +241,52 @@ def repo_ref(cwd: str) -> str | None:
     return ref[:256] if ref else None
 
 
+def _harness_claims() -> list[str]:
+    """Every harness identity claim: ASQAV_HARNESS plus ``--harness`` arguments."""
+    claims: list[str] = []
+    env = os.environ.get("ASQAV_HARNESS", "")
+    if env:
+        claims.append(env)
+    args = sys.argv[1:]
+    for index, arg in enumerate(args):
+        if arg == "--harness" and index + 1 < len(args):
+            value = args[index + 1]
+            if value:
+                claims.append(value)
+        elif arg.startswith("--harness="):
+            value = arg.split("=", 1)[1]
+            if value:
+                claims.append(value)
+    return claims
+
+
 def harness() -> dict[str, str]:
-    """The harness running the hook: ``--harness`` argument, then ASQAV_HARNESS."""
-    name = os.environ.get("ASQAV_HARNESS") or "claude-code"
-    if "--harness" in sys.argv[1:-1]:
-        name = sys.argv[sys.argv.index("--harness") + 1]
-    return HARNESSES.get(name, HARNESSES["claude-code"])
+    """The harness running the hook, from ``--harness`` and ``ASQAV_HARNESS``.
+
+    Identity is never inferred from a tool name. Missing, conflicting, or
+    unrecognized claims are recorded explicitly as unknown/incomplete.
+    """
+    claims = _harness_claims()
+    if not claims:
+        return {
+            **UNKNOWN_HARNESS,
+            "attribution_status": "incomplete",
+            "attribution_reason": "missing-harness-identity",
+        }
+    if len(set(claims)) > 1:
+        return {
+            **UNKNOWN_HARNESS,
+            "attribution_status": "incomplete",
+            "attribution_reason": "conflicting-harness-identity",
+        }
+    name = claims[0]
+    if name not in HARNESSES:
+        return {
+            **UNKNOWN_HARNESS,
+            "attribution_status": "unknown",
+            "attribution_reason": "unrecognized-harness-identity",
+        }
+    return {**HARNESSES[name], "attribution_status": "complete"}
 
 
 def command_text(tool_input: dict[str, Any]) -> str:
@@ -258,12 +351,52 @@ def warn_user(message: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _is_denied(event: dict[str, Any], response: Any) -> bool:
+    if event.get("denied") is True:
+        return True
+    for key in ("decision", "permission_decision"):
+        value = event.get(key)
+        if isinstance(value, str) and value.lower() in {"deny", "denied"}:
+            return True
+    if isinstance(response, dict):
+        if response.get("denied") is True or response.get("permission_denied") is True:
+            return True
+    return False
+
+
+def _is_failed(event: dict[str, Any], response: Any) -> bool:
+    if event.get("is_error") is True or event.get("is_interrupt") is True:
+        return True
+    if event.get("error"):
+        return True
+    if isinstance(response, dict):
+        if (
+            response.get("is_error") is True
+            or response.get("is_interrupt") is True
+            or response.get("interrupted") is True
+        ):
+            return True
+        if response.get("error"):
+            return True
+    return False
+
+
 def handle_pre_tool_use(event: dict[str, Any]) -> None:
     tool_name = event.get("tool_name", "")
+    if _is_denied(event, None):
+        append_gap(
+            event.get("session_id", ""),
+            "denied_tool",
+            tool_name=_safe_name(tool_name),
+        )
+        return
     if tool_name not in FILE_TOOLS | PATCH_TOOLS:
         return
     cwd = event.get("cwd")
-    paths = file_paths_from_input(tool_name, event.get("tool_input") or {}, cwd)
+    tool_input = event.get("tool_input")
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    paths = file_paths_from_input(tool_name, tool_input, cwd)
     head = git_head(cwd or os.getcwd()) if paths else None
     for path in paths:
         append_record(
@@ -282,8 +415,18 @@ def handle_pre_tool_use(event: dict[str, Any]) -> None:
 
 def handle_post_tool_use(event: dict[str, Any]) -> None:
     tool_name = event.get("tool_name", "")
-    tool_input = event.get("tool_input") or {}
+    tool_input = event.get("tool_input")
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    response = event.get("tool_response")
     session_id = event.get("session_id", "")
+    safe_tool = _safe_name(tool_name)
+    if _is_denied(event, response):
+        append_gap(session_id, "denied_tool", tool_name=safe_tool)
+        return
+    if _is_failed(event, response):
+        append_gap(session_id, "failed_tool", tool_name=safe_tool)
+        return
     record: dict[str, Any] = {
         "ts": time.time(),
         "event": "post",
@@ -291,7 +434,11 @@ def handle_post_tool_use(event: dict[str, Any]) -> None:
         "cwd": event.get("cwd"),
     }
     if tool_name in FILE_TOOLS | PATCH_TOOLS:
-        for path in file_paths_from_input(tool_name, tool_input, event.get("cwd")):
+        paths = file_paths_from_input(tool_name, tool_input, event.get("cwd"))
+        if not paths:
+            append_gap(session_id, "unrecorded_tool", tool_name=safe_tool)
+            return
+        for path in paths:
             append_record(session_id, {**record, "file_path": path, "post_sha256": sha256_file(path)})
         return
     if tool_name in SHELL_TOOLS:
@@ -300,14 +447,31 @@ def handle_post_tool_use(event: dict[str, Any]) -> None:
         # name (first token), so secrets in arguments stay on the machine.
         record["command_sha256"] = sha256_text(command)
         record["program"] = command.strip().split(" ", 1)[0][:64] if command.strip() else ""
-        response = event.get("tool_response")
         if response is not None:
             record["response_sha256"] = sha256_text(
                 json.dumps(response, sort_keys=True, default=str)
             )
-    else:
+        append_record(session_id, record)
         return
-    append_record(session_id, record)
+    # Other tool classes (Read, WebFetch, MCP tools, ...) are counted as a
+    # coverage gap with a sanitized name only, never with their payloads.
+    append_gap(session_id, "unrecorded_tool", tool_name=safe_tool)
+
+
+def handle_permission_denied(event: dict[str, Any]) -> None:
+    append_gap(
+        event.get("session_id", ""),
+        "denied_tool",
+        tool_name=_safe_name(event.get("tool_name", "")),
+    )
+
+
+def handle_post_tool_use_failure(event: dict[str, Any]) -> None:
+    append_gap(
+        event.get("session_id", ""),
+        "failed_tool",
+        tool_name=_safe_name(event.get("tool_name", "")),
+    )
 
 
 def build_session_summary(
@@ -318,17 +482,40 @@ def build_session_summary(
     The summary is the producer-declared canonical representation of the
     session's change set; ``change_digest`` is the SHA-256 over its canonical
     JSON bytes, so anyone holding the summary file can re-derive the digest.
+
+    ``files`` holds only paths with an observed post-state. Pre-only paths
+    (for example a denied edit) are listed as unconfirmed coverage gaps and
+    never reported as changes. ``coverage`` counts sanitized gap records so
+    incomplete observation is visible without storing raw payloads.
     """
     files: dict[str, dict[str, Any]] = {}
     bash_calls: list[dict[str, Any]] = []
+    gaps: dict[str, int] = {}
+    unhandled_names: list[str] = []
+    tool_call_count = 0
     for rec in records:
+        event = rec.get("event")
+        if event == "gap":
+            kind = rec.get("gap")
+            if isinstance(kind, str) and kind:
+                gaps[kind] = gaps.get(kind, 0) + 1
+                if kind == "unhandled_event":
+                    name = rec.get("hook_event_name")
+                    if isinstance(name, str) and name and name not in unhandled_names:
+                        unhandled_names.append(name)
+            continue
         path = rec.get("file_path")
         if path:
-            entry = files.setdefault(path, {"pre_sha256": None, "post_sha256": None})
-            if rec.get("event") == "pre" and entry["pre_sha256"] is None:
+            entry = files.setdefault(
+                path, {"pre_sha256": None, "post_sha256": None, "post_observed": False}
+            )
+            if event == "pre" and entry["pre_sha256"] is None:
                 entry["pre_sha256"] = rec.get("pre_sha256")
-            if rec.get("event") == "post" and rec.get("post_sha256") is not None:
-                entry["post_sha256"] = rec.get("post_sha256")
+            if event == "post":
+                entry["post_observed"] = True
+                if rec.get("post_sha256") is not None:
+                    entry["post_sha256"] = rec.get("post_sha256")
+                tool_call_count += 1
         elif rec.get("command_sha256"):
             bash_calls.append(
                 {
@@ -337,12 +524,30 @@ def build_session_summary(
                     "response_sha256": rec.get("response_sha256"),
                 }
             )
+            if event == "post":
+                tool_call_count += 1
+    confirmed = {
+        path: {"pre_sha256": entry["pre_sha256"], "post_sha256": entry["post_sha256"]}
+        for path, entry in files.items()
+        if entry["post_observed"]
+    }
+    unconfirmed = sorted(
+        path for path, entry in files.items() if not entry["post_observed"]
+    )
+    if unconfirmed:
+        gaps["unconfirmed_pre"] = len(unconfirmed)
+    coverage: dict[str, Any] = {"complete": not gaps, "gaps": gaps}
+    if unconfirmed:
+        coverage["unconfirmed_files"] = unconfirmed[:20]
+    if unhandled_names:
+        coverage["unhandled_event_names"] = sorted(unhandled_names)[:20]
     return {
         "producer": USER_AGENT,
         "session_id": session_id,
-        "files": files,
+        "files": confirmed,
         "bash_calls": bash_calls,
-        "tool_call_count": len(records),
+        "tool_call_count": tool_call_count,
+        "coverage": coverage,
     }
 
 
@@ -377,7 +582,10 @@ def build_sign_request(
         "agent_id": agent_id,
         "tool": source["tool"],
         "attestation_source": source["attestation_source"],
+        "attribution_status": source["attribution_status"],
     }
+    if source.get("attribution_reason"):
+        authored_by["attribution_reason"] = source["attribution_reason"]
     model_id = os.environ.get("ASQAV_MODEL_ID")
     if model_id:
         authored_by["model_id"] = model_id
@@ -474,33 +682,72 @@ def sign_via_sdk(body: dict[str, Any], *, api_key: str, agent_id: str) -> dict[s
     }
 
 
+def coverage_note(summary: dict[str, Any]) -> str:
+    """User-visible note when the receipt covers only part of the session."""
+    coverage = summary.get("coverage") or {}
+    if coverage.get("complete", True):
+        return ""
+    gaps = coverage.get("gaps") or {}
+    note = "record coverage incomplete (" + ", ".join(
+        f"{key}={value}" for key, value in sorted(gaps.items())
+    ) + ")"
+    names = coverage.get("unhandled_event_names") or []
+    if names:
+        note += "; unhandled events: " + ", ".join(names[:5])
+    if not summary["files"] and not summary["bash_calls"]:
+        note += "; no completed file or shell action recorded"
+    return note
+
+
+def attribution_note(source: dict[str, str]) -> str:
+    """User-visible note when the harness identity is not a known harness."""
+    status = source.get("attribution_status")
+    if status == "complete":
+        return ""
+    reason = source.get("attribution_reason", "")
+    return f"attribution {status} ({reason})"
+
+
+def _append_notes(message: str, notes: list[str]) -> str:
+    notes = [note for note in notes if note]
+    if not notes:
+        return message
+    return message.rstrip(".") + ". " + "; ".join(notes) + "."
+
+
 def handle_stop(event: dict[str, Any]) -> None:
     session_id = event.get("session_id", "")
     records = load_records(session_id)
     if not records:
         return  # nothing buffered, nothing to sign
+    summary = build_session_summary(session_id, records)
+    notes = [attribution_note(harness()), coverage_note(summary)]
     api_key = os.environ.get("ASQAV_API_KEY")
     if not api_key:
-        warn_user("ASQAV_API_KEY not set; session activity buffered, no receipt signed.")
+        warn_user(_append_notes(
+            "ASQAV_API_KEY not set; session activity buffered, no receipt signed.",
+            notes,
+        ))
         return
     agent_id = os.environ.get("ASQAV_AGENT_ID")
     if not agent_id:
-        warn_user(
+        warn_user(_append_notes(
             "ASQAV_AGENT_ID not set; create an agent at "
             "https://www.asqav.com/dashboard (or POST /api/v1/agents/create) "
-            "and export it."
-        )
+            "and export it.",
+            notes,
+        ))
         return
     cwd = event.get("cwd") or os.getcwd()
-    summary = build_session_summary(session_id, records)
     body = build_sign_request(
         summary=summary, agent_id=agent_id, cwd=cwd, session_id=session_id
     )
     if body is None:
-        warn_user(
+        warn_user(_append_notes(
             "not inside a git repository (repo_ref/commit_sha "
-            "unavailable); no code_authorship receipt signed."
-        )
+            "unavailable); no code_authorship receipt signed.",
+            notes,
+        ))
         return
     base = _base_sha_from_records(records)
     if base and base != body["commit_sha"]:
@@ -527,9 +774,10 @@ def handle_stop(event: dict[str, Any]) -> None:
                 detail = f" {exc.read().decode('utf-8', errors='replace')[:200]}"
             except Exception:  # noqa: BLE001
                 detail = ""
-        warn_user(
-            f"receipt signing failed ({exc}{detail}); your session is unaffected."
-        )
+        warn_user(_append_notes(
+            f"receipt signing failed ({exc}{detail}); your session is unaffected.",
+            notes,
+        ))
         return
 
     rotate_buffer(session_id)
@@ -541,7 +789,7 @@ def handle_stop(event: dict[str, Any]) -> None:
     message = f"asqav: signed code_authorship receipt {sig_id}"
     if verify_url:
         message += f" verify at {verify_url}"
-    emit_system_message(message)
+    emit_system_message(_append_notes(message, notes))
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +800,8 @@ def handle_stop(event: dict[str, Any]) -> None:
 HANDLERS = {
     "PreToolUse": handle_pre_tool_use,
     "PostToolUse": handle_post_tool_use,
+    "PostToolUseFailure": handle_post_tool_use_failure,
+    "PermissionDenied": handle_permission_denied,
     "Stop": handle_stop,
     "SessionEnd": handle_stop,
 }
@@ -562,9 +812,27 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         event = json.loads(raw)
-        handler = HANDLERS.get(event.get("hook_event_name", ""))
+        if not isinstance(event, dict):
+            raise ValueError("hook event payload is not a JSON object")
+        name = event.get("hook_event_name")
+        handler = HANDLERS.get(name) if isinstance(name, str) else None
         if handler is not None:
             handler(event)
+        elif isinstance(name, str) and name in IRRELEVANT_EVENTS:
+            return 0
+        else:
+            print(
+                f"asqav: warning: unhandled hook event {_safe_name(name)!r}; "
+                "receipt coverage incomplete.",
+                file=sys.stderr,
+            )
+            session_id = event.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                append_gap(
+                    session_id,
+                    "unhandled_event",
+                    hook_event_name=_safe_name(name),
+                )
     except Exception as exc:  # noqa: BLE001 - fail open by contract
         print(f"asqav: warning: hook error ({exc}); your session is unaffected.", file=sys.stderr)
     return 0

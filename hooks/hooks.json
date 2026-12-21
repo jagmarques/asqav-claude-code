@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 15
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 15
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 60
           }
         ]
@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 60
           }
         ]
