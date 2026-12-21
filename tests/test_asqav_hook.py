@@ -505,3 +505,307 @@ def test_open_private_refuses_symlink(tmp_path):
     with pytest.raises(OSError):
         asqav_hook.open_private(str(link))
     assert target.read_text() == "orig"
+
+
+# ---------------------------------------------------------------------------
+# Harness identity: unknown names are never attributed to claude-code
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_harness_name_is_not_attributed(monkeypatch, tmp_path):
+    repo = git_repo(tmp_path)
+    summary = asqav_hook.build_session_summary(
+        "s-wire", [{"event": "post", "file_path": "a.txt", "post_sha256": "y" * 64}]
+    )
+    monkeypatch.delenv("ASQAV_HARNESS", raising=False)
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness", "codx"])
+    assert asqav_hook.harness_name() == "codx"
+    assert asqav_hook.harness() is None
+    assert (
+        asqav_hook.build_sign_request(
+            summary=summary, agent_id="agt_test", cwd=str(repo), session_id="s-wire"
+        )
+        is None
+    )
+
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py"])
+    monkeypatch.setenv("ASQAV_HARNESS", "cursor")
+    assert asqav_hook.harness() is None
+
+    # A trailing --harness with no value is a missing name, not the default.
+    monkeypatch.delenv("ASQAV_HARNESS")
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness"])
+    assert asqav_hook.harness_name() == ""
+    assert asqav_hook.harness() is None
+
+
+def test_harness_flag_beats_env_and_known_names_still_work(monkeypatch):
+    monkeypatch.setenv("ASQAV_HARNESS", "codex")
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness", "claude-code"])
+    assert asqav_hook.harness()["tool"] == "claude-code"
+    monkeypatch.setenv("ASQAV_HARNESS", "codx")
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness", "codex"])
+    assert asqav_hook.harness()["tool"] == "codex"
+
+
+def test_stop_with_unknown_harness_warns_and_signs_nothing(tmp_path):
+    sid = "sess-unknown-harness-1"
+    repo = git_repo(tmp_path)
+    post = {
+        "session_id": sid,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "cwd": str(repo),
+        "tool_input": {"command": "echo hi"},
+        "tool_response": {"stdout": "hi", "stderr": "", "exit_code": 0},
+    }
+    assert run_hook(post, {"ASQAV_HARNESS": "codx"}).returncode == 0
+    result = run_hook(
+        {"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)},
+        {
+            "ASQAV_HARNESS": "codx",
+            "ASQAV_API_KEY": "sk_test_fake",
+            "ASQAV_AGENT_ID": "agt_fake",
+            "ASQAV_API_URL": "http://127.0.0.1:1",
+        },
+    )
+    assert result.returncode == 0
+    assert b"unknown harness" in result.stderr
+    assert b"codx" in result.stderr
+    payload = json.loads(result.stdout)  # exactly one systemMessage object
+    assert "unknown harness" in payload["systemMessage"]
+    assert "codx" in payload["systemMessage"]
+    # The activity stays buffered; nothing was summarised or signed.
+    assert asqav_hook.load_records(sid)
+    base = asqav_hook.buffer_path(sid).replace(".jsonl", "")
+    assert not os.path.exists(base + ".summary.json")
+    assert not os.path.exists(base + ".receipt.json")
+
+
+# ---------------------------------------------------------------------------
+# Event coverage: unknown hook events are recorded and surfaced, not dropped
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_hook_event_is_recorded_and_surfaced(tmp_path):
+    sid = "sess-unknown-event-1"
+    event = {
+        "session_id": sid,
+        "hook_event_name": "Notification",
+        "message": "hello",
+        "cwd": str(tmp_path),
+    }
+    result = run_hook(event)
+    assert result.returncode == 0
+    assert b"Notification" in result.stderr
+    assert b"decision" not in result.stdout
+    payload = json.loads(result.stdout)
+    assert "Notification" in payload["systemMessage"]
+    records = asqav_hook.load_records(sid)
+    assert len(records) == 1
+    assert records[0]["event"] == "uncovered"
+    assert records[0]["hook_event_name"] == "Notification"
+    summary = asqav_hook.build_session_summary(sid, records)
+    assert summary["uncovered_hook_events"] == ["Notification"]
+    assert summary["tool_call_count"] == 0
+
+
+def test_event_without_hook_event_name_is_surfaced_not_dropped(tmp_path):
+    sid = "sess-unnamed-event-1"
+    result = run_hook({"session_id": sid, "cwd": str(tmp_path)})
+    assert result.returncode == 0
+    assert b"(missing)" in result.stderr
+    records = asqav_hook.load_records(sid)
+    assert records[0]["event"] == "uncovered"
+    assert records[0]["hook_event_name"] == "(missing)"
+
+
+def test_covered_events_leave_no_uncovered_list(tmp_path):
+    sid = "sess-covered-1"
+    event = {
+        "session_id": sid,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "cwd": str(tmp_path),
+        "tool_input": {"command": "ls"},
+        "tool_response": "ok",
+    }
+    result = run_hook(event)
+    assert result.returncode == 0
+    assert result.stdout == b""
+    summary = asqav_hook.build_session_summary(sid, asqav_hook.load_records(sid))
+    assert summary["uncovered_hook_events"] == []
+    assert summary["tool_call_count"] == 1
+
+
+def test_stop_surfaces_coverage_gap_when_signing(tmp_path, monkeypatch, capsys):
+    repo = git_repo(tmp_path)
+    sid = "sess-gap-1"
+    monkeypatch.delenv("ASQAV_HARNESS", raising=False)
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py"])
+    asqav_hook.append_record(
+        sid, {"event": "uncovered", "hook_event_name": "Notification", "cwd": str(repo)}
+    )
+    asqav_hook.append_record(sid, {"event": "post", "command_sha256": "a" * 64, "program": "ls"})
+    monkeypatch.setenv("ASQAV_API_KEY", "sk_test_fake")
+    monkeypatch.setenv("ASQAV_AGENT_ID", "agt_fake")
+    fake = {"signature_id": "sig_GAP", "verification_url": "https://asqav.com/verify/sig_GAP"}
+    monkeypatch.setattr(asqav_hook, "sign_via_sdk", lambda *a, **k: fake)
+    monkeypatch.setattr(asqav_hook, "sign_via_https", lambda *a, **k: fake)
+    asqav_hook.handle_stop({"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)})
+    captured = capsys.readouterr()
+    assert "Notification" in captured.err
+    assert "coverage" in captured.err
+    payload = json.loads(captured.out.strip())  # one systemMessage object on stdout
+    assert "sig_GAP" in payload["systemMessage"]
+    assert "Notification" in payload["systemMessage"]
+    assert "coverage" in payload["systemMessage"]
+    summary_path = asqav_hook.buffer_path(sid).replace(".jsonl", ".summary.json")
+    with open(summary_path, encoding="utf-8") as fh:
+        on_disk = json.load(fh)
+    assert on_disk["uncovered_hook_events"] == ["Notification"]
+
+
+# ---------------------------------------------------------------------------
+# Claude Code and Codex side by side, both install orders
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("order", [("claude-code", "codex"), ("codex", "claude-code")])
+def test_claude_and_codex_side_by_side_both_install_orders(tmp_path, monkeypatch, capsys, order):
+    repo = git_repo(tmp_path)
+    (repo / "claude.txt").write_text("one\n")
+    (repo / "codex.txt").write_text("one\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "seed"], cwd=repo, check=True)
+
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: codex.txt\n"
+        "@@\n"
+        "-one\n"
+        "+codex\n"
+        "*** End Patch\n"
+    )
+    commands = {
+        "claude-code": [sys.executable, SCRIPT],
+        "codex": [sys.executable, SCRIPT, "--harness", "codex"],
+    }
+    steps = {
+        "claude-code": [
+            {
+                "session_id": "claude-side-1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "cwd": str(repo),
+                "tool_input": {
+                    "file_path": str(repo / "claude.txt"),
+                    "old_string": "one",
+                    "new_string": "claude",
+                },
+            },
+            {
+                "session_id": "claude-side-1",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Edit",
+                "cwd": str(repo),
+                "tool_input": {
+                    "file_path": str(repo / "claude.txt"),
+                    "old_string": "one",
+                    "new_string": "claude",
+                },
+                "tool_response": {"success": True},
+            },
+        ],
+        "codex": [
+            {
+                "session_id": "codex-side-1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "turn_id": "t1",
+                "cwd": str(repo),
+                "tool_input": {"command": patch},
+            },
+            {
+                "session_id": "codex-side-1",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "apply_patch",
+                "turn_id": "t1",
+                "cwd": str(repo),
+                "tool_input": {"command": patch},
+                "tool_response": "ok",
+            },
+        ],
+    }
+    new_text = {"claude-code": "claude\n", "codex": "codex\n"}
+    env = os.environ.copy()
+    env.pop("ASQAV_HARNESS", None)
+    env["ASQAV_BUFFER_DIR"] = str(tmp_path / "buffers")
+    for host in order:
+        pre, post = steps[host]
+        result = subprocess.run(
+            commands[host],
+            input=json.dumps(pre).encode("utf-8"),
+            capture_output=True,
+            env=env,
+            timeout=60,
+        )
+        assert result.returncode == 0, host
+        own = "claude.txt" if host == "claude-code" else "codex.txt"
+        (repo / own).write_text(new_text[host])
+        result = subprocess.run(
+            commands[host],
+            input=json.dumps(post).encode("utf-8"),
+            capture_output=True,
+            env=env,
+            timeout=60,
+        )
+        assert result.returncode == 0, host
+
+    captured = {}
+
+    def fake_sign(body, *, api_key, agent_id):
+        tool = body["authored_by"]["tool"]
+        captured[tool] = body
+        return {
+            "signature_id": f"sig_{tool}",
+            "verification_url": f"https://asqav.com/verify/sig_{tool}",
+        }
+
+    monkeypatch.setenv("ASQAV_API_KEY", "sk_test_fake")
+    monkeypatch.setenv("ASQAV_AGENT_ID", "agt_fake")
+    monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
+    monkeypatch.delenv("ASQAV_HARNESS", raising=False)
+    monkeypatch.setattr(asqav_hook, "sign_via_sdk", fake_sign)
+    monkeypatch.setattr(asqav_hook, "sign_via_https", fake_sign)
+    for host in order:
+        monkeypatch.setattr(sys, "argv", commands[host][1:])
+        sid = steps[host][0]["session_id"]
+        asqav_hook.handle_stop({"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)})
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 2  # one systemMessage per host Stop
+    assert all("signed code_authorship receipt" in json.loads(line)["systemMessage"] for line in lines)
+
+    assert set(captured) == {"claude-code", "codex"}
+    claude, codex = captured["claude-code"], captured["codex"]
+    assert claude["authored_by"]["attestation_source"] == "claude-code-hooks"
+    assert claude["change_ref"] == "claude-code:session:claude-side-1"
+    assert codex["authored_by"]["attestation_source"] == "codex-hooks"
+    assert codex["change_ref"] == "codex:session:codex-side-1"
+
+    expected = {
+        "claude-code": ("claude-side-1", "claude.txt"),
+        "codex": ("codex-side-1", "codex.txt"),
+    }
+    for tool, (sid, own) in expected.items():
+        summary_path = asqav_hook.buffer_path(sid).replace(".jsonl", ".summary.json")
+        with open(summary_path, encoding="utf-8") as fh:
+            summary = json.load(fh)
+        names = [os.path.basename(p) for p in summary["files"]]
+        assert names == [own], (tool, names)  # each host covers only its own file
+        entry = next(iter(summary["files"].values()))
+        assert entry["pre_sha256"] == hashlib.sha256(b"one\n").hexdigest()
+        assert entry["post_sha256"] == hashlib.sha256(new_text[tool].encode()).hexdigest()
+        assert summary["uncovered_hook_events"] == []
+        canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        assert captured[tool]["change_digest"] == "sha256:" + hashlib.sha256(canonical).hexdigest()

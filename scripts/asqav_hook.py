@@ -188,12 +188,27 @@ def repo_ref(cwd: str) -> str | None:
     return ref[:256] if ref else None
 
 
-def harness() -> dict[str, str]:
-    """The harness running the hook: ``--harness`` argument, then ASQAV_HARNESS."""
-    name = os.environ.get("ASQAV_HARNESS") or "claude-code"
-    if "--harness" in sys.argv[1:-1]:
-        name = sys.argv[sys.argv.index("--harness") + 1]
-    return HARNESSES.get(name, HARNESSES["claude-code"])
+def harness_name() -> str:
+    """The harness name the hook was told it runs under: ``--harness``, then ASQAV_HARNESS.
+
+    With neither, the plain hook command is Claude Code's own hooks.json / settings
+    snippet, so claude-code is the only default. A trailing ``--harness`` with no
+    value yields "" (unknown), never the default.
+    """
+    argv = sys.argv[1:]
+    for index, arg in enumerate(argv):
+        if arg == "--harness":
+            return argv[index + 1] if index + 1 < len(argv) else ""
+    return os.environ.get("ASQAV_HARNESS") or "claude-code"
+
+
+def harness() -> dict[str, str] | None:
+    """The attribution for harness_name(), or None when the name is not known.
+
+    An unrecognised name must never fall back to Claude Code's label: the receipt
+    would then carry an attestation this host never made.
+    """
+    return HARNESSES.get(harness_name())
 
 
 def command_text(tool_input: dict[str, Any]) -> str:
@@ -337,12 +352,20 @@ def build_session_summary(
                     "response_sha256": rec.get("response_sha256"),
                 }
             )
+    uncovered = sorted(
+        {
+            rec.get("hook_event_name") or "(missing)"
+            for rec in records
+            if rec.get("event") == "uncovered"
+        }
+    )
     return {
         "producer": USER_AGENT,
         "session_id": session_id,
         "files": files,
         "bash_calls": bash_calls,
-        "tool_call_count": len(records),
+        "uncovered_hook_events": uncovered,
+        "tool_call_count": sum(1 for rec in records if rec.get("event") != "uncovered"),
     }
 
 
@@ -364,7 +387,8 @@ def build_sign_request(
     """Build the SignRequest body for the code_authorship receipt.
 
     Returns None when the required git facts (repo_ref + commit_sha) are
-    unavailable; the cloud requires both on this receipt type.
+    unavailable (the cloud requires both on this receipt type), or when the
+    harness name is unknown (see harness()).
     """
     head = git_head(cwd)
     ref = repo_ref(cwd)
@@ -373,6 +397,8 @@ def build_sign_request(
     canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     source = harness()
+    if source is None:
+        return None
     authored_by: dict[str, Any] = {
         "agent_id": agent_id,
         "tool": source["tool"],
@@ -479,6 +505,13 @@ def handle_stop(event: dict[str, Any]) -> None:
     records = load_records(session_id)
     if not records:
         return  # nothing buffered, nothing to sign
+    if harness() is None:
+        warn_user(
+            f"unknown harness name {harness_name()!r}: not attributing this session to "
+            "claude-code by default; no code_authorship receipt signed. Use --harness "
+            f"or ASQAV_HARNESS with a known name ({', '.join(sorted(HARNESSES))})."
+        )
+        return
     api_key = os.environ.get("ASQAV_API_KEY")
     if not api_key:
         warn_user("ASQAV_API_KEY not set; session activity buffered, no receipt signed.")
@@ -493,6 +526,16 @@ def handle_stop(event: dict[str, Any]) -> None:
         return
     cwd = event.get("cwd") or os.getcwd()
     summary = build_session_summary(session_id, records)
+    gap = ""
+    if summary["uncovered_hook_events"]:
+        gap = (
+            "receipt coverage gap: hook event(s) "
+            + ", ".join(summary["uncovered_hook_events"])
+            + " were observed but not covered by this hook version; they are listed in "
+            "the signed session summary."
+        )
+        # stderr only: the single systemMessage for this Stop is emitted below.
+        print(f"asqav: warning: {gap}", file=sys.stderr)
     body = build_sign_request(
         summary=summary, agent_id=agent_id, cwd=cwd, session_id=session_id
     )
@@ -500,6 +543,7 @@ def handle_stop(event: dict[str, Any]) -> None:
         warn_user(
             "not inside a git repository (repo_ref/commit_sha "
             "unavailable); no code_authorship receipt signed."
+            + (f" {gap}" if gap else "")
         )
         return
     base = _base_sha_from_records(records)
@@ -529,6 +573,7 @@ def handle_stop(event: dict[str, Any]) -> None:
                 detail = ""
         warn_user(
             f"receipt signing failed ({exc}{detail}); your session is unaffected."
+            + (f" {gap}" if gap else "")
         )
         return
 
@@ -541,12 +586,37 @@ def handle_stop(event: dict[str, Any]) -> None:
     message = f"asqav: signed code_authorship receipt {sig_id}"
     if verify_url:
         message += f" verify at {verify_url}"
+    if gap:
+        message += f" {gap}"
     emit_system_message(message)
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+
+def handle_uncovered_event(event: dict[str, Any]) -> None:
+    """Surface a hook event this version has no handler for.
+
+    An unknown ``hook_event_name`` used to be dropped silently, so the receipt
+    looked complete while those events never appeared in it. Buffer the gap
+    under ``uncovered`` so the signed summary lists it, and tell the user.
+    """
+    name = str(event.get("hook_event_name") or "").strip()[:64] or "(missing)"
+    append_record(
+        event.get("session_id", ""),
+        {
+            "ts": time.time(),
+            "event": "uncovered",
+            "hook_event_name": name,
+            "cwd": event.get("cwd"),
+        },
+    )
+    warn_user(
+        f"hook event {name!r} is not covered by this hook version; recorded as an "
+        "uncovered event in the session summary."
+    )
 
 
 HANDLERS = {
@@ -562,9 +632,8 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         event = json.loads(raw)
-        handler = HANDLERS.get(event.get("hook_event_name", ""))
-        if handler is not None:
-            handler(event)
+        handler = HANDLERS.get(event.get("hook_event_name", ""), handle_uncovered_event)
+        handler(event)
     except Exception as exc:  # noqa: BLE001 - fail open by contract
         print(f"asqav: warning: hook error ({exc}); your session is unaffected.", file=sys.stderr)
     return 0
