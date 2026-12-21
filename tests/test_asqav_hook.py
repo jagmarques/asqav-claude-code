@@ -546,6 +546,8 @@ def test_harness_flag_beats_env_and_known_names_still_work(monkeypatch):
     monkeypatch.setenv("ASQAV_HARNESS", "codx")
     monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness", "codex"])
     assert asqav_hook.harness()["tool"] == "codex"
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness", "codx"])
+    assert asqav_hook.harness() is None
 
 
 def test_stop_with_unknown_harness_warns_and_signs_nothing(tmp_path):
@@ -892,8 +894,8 @@ def test_negctl_omitted_harness_value_is_never_labelled_claude_code(tmp_path):
 
 def test_negctl_uncovered_event_is_listed_and_covered_event_is_not(tmp_path):
     # NEGCTL: plant one covered PostToolUse record next to one unrecognized Notification record;
-    # the same build_session_summary the coverage tests assert on must list only the
-    # unrecognized event and still count the covered call as a tool call.
+    # the same build_session_summary and Stop path the coverage tests assert on must list only
+    # the unrecognized event, still count the covered call as a tool call, and surface the gap.
     sid = "sess-negctl-coverage-1"
     run_hook(
         {
@@ -911,3 +913,17 @@ def test_negctl_uncovered_event_is_listed_and_covered_event_is_not(tmp_path):
 
     assert summary["uncovered_hook_events"] == ["Notification"]
     assert summary["tool_call_count"] == 1
+
+    stop = run_hook(
+        {"session_id": sid, "hook_event_name": "Stop", "cwd": str(tmp_path)},
+        {
+            "ASQAV_HARNESS": "claude-code",
+            "ASQAV_API_KEY": "sk_test_fake",
+            "ASQAV_AGENT_ID": "agt_fake",
+            "ASQAV_API_URL": "http://127.0.0.1:1",
+        },
+    )
+    assert stop.returncode == 0
+    assert b"coverage gap" in stop.stderr
+    assert b"Notification" in stop.stderr
+    assert "coverage gap" in json.loads(stop.stdout)["systemMessage"]
