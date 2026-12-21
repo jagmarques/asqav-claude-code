@@ -58,3 +58,10 @@ def test_negctl_problems_flags_every_missing_notice_part():
     assert "asondy relay" in found
     assert "producer-asserted" in found
     assert "Retired" in found
+
+
+def test_readme_reconciles_attribution_claims():
+    text = README.read_text(encoding="utf-8").lower()
+    for needle in ("claude-code-hooks", "codex-hooks", "unknown", "incomplete"):
+        assert needle in text, needle
+    assert "always carries" not in text
