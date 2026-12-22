@@ -438,8 +438,11 @@ def handle_post_tool_use(event: dict[str, Any]) -> None:
         if not paths:
             append_gap(session_id, "unrecorded_tool", tool_name=safe_tool)
             return
-        for path in paths:
-            append_record(session_id, {**record, "file_path": path, "post_sha256": sha256_file(path)})
+        for part, path in enumerate(paths):
+            append_record(
+                session_id,
+                {**record, "part": part, "file_path": path, "post_sha256": sha256_file(path)},
+            )
         return
     if tool_name in SHELL_TOOLS:
         command = command_text(tool_input)
@@ -483,9 +486,10 @@ def build_session_summary(
     session's change set; ``change_digest`` is the SHA-256 over its canonical
     JSON bytes, so anyone holding the summary file can re-derive the digest.
 
-    ``files`` holds only paths with an observed post-state. Pre-only paths
-    (for example a denied edit) are listed as unconfirmed coverage gaps and
-    never reported as changes. ``coverage`` counts sanitized gap records so
+    ``files`` holds only paths with an observed post-state. A pre-state with
+    no post-state of its own (for example a denied edit) is an unconfirmed
+    coverage gap, also when another call changed the same path. A call that
+    touches several files counts once. ``coverage`` counts sanitized gap records so
     incomplete observation is visible without storing raw payloads.
     """
     files: dict[str, dict[str, Any]] = {}
@@ -507,15 +511,20 @@ def build_session_summary(
         path = rec.get("file_path")
         if path:
             entry = files.setdefault(
-                path, {"pre_sha256": None, "post_sha256": None, "post_observed": False}
+                path,
+                {"pre_sha256": None, "post_sha256": None, "post_observed": False, "open": 0},
             )
-            if event == "pre" and entry["pre_sha256"] is None:
-                entry["pre_sha256"] = rec.get("pre_sha256")
+            if event == "pre":
+                entry["open"] += 1
+                if entry["pre_sha256"] is None:
+                    entry["pre_sha256"] = rec.get("pre_sha256")
             if event == "post":
                 entry["post_observed"] = True
+                entry["open"] = max(0, entry["open"] - 1)
                 if rec.get("post_sha256") is not None:
                     entry["post_sha256"] = rec.get("post_sha256")
-                tool_call_count += 1
+                if not rec.get("part"):
+                    tool_call_count += 1
         elif rec.get("command_sha256"):
             bash_calls.append(
                 {
@@ -531,9 +540,7 @@ def build_session_summary(
         for path, entry in files.items()
         if entry["post_observed"]
     }
-    unconfirmed = sorted(
-        path for path, entry in files.items() if not entry["post_observed"]
-    )
+    unconfirmed = sorted(path for path, entry in files.items() if entry["open"])
     if unconfirmed:
         gaps["unconfirmed_pre"] = len(unconfirmed)
     coverage: dict[str, Any] = {"complete": not gaps, "gaps": gaps}

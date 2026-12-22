@@ -455,6 +455,61 @@ def test_pre_only_without_denial_event_is_unconfirmed(tmp_path):
     assert summary["coverage"]["unconfirmed_files"] == [str(target)]
 
 
+def _run_tool(sid: str, repo, tool: str, tool_input: dict, *events: str) -> None:
+    for name in events:
+        event = {
+            "session_id": sid,
+            "hook_event_name": name,
+            "tool_name": tool,
+            "cwd": str(repo),
+            "tool_input": tool_input,
+        }
+        assert run_hook(event).returncode == 0
+
+
+def _summary(sid: str) -> dict:
+    return asqav_hook.build_session_summary(sid, asqav_hook.load_records(sid))
+
+
+def test_multi_file_patch_counts_as_one_call(tmp_path):
+    repo = git_repo(tmp_path)
+    names = ["a.txt", "b.txt", "c.txt"]
+    patch = "*** Begin Patch\n" + "".join(
+        f"*** Update File: {name}\n@@\n-x\n+y\n" for name in names
+    ) + "*** End Patch"
+    sid = "sess-multi-1"
+    _run_tool(sid, repo, "apply_patch", {"command": patch}, "PreToolUse", "PostToolUse")
+    summary = _summary(sid)
+    assert sorted(summary["files"]) == [str(repo / name) for name in names]
+    assert summary["tool_call_count"] == 1
+    assert summary["coverage"] == {"complete": True, "gaps": {}}
+
+    edit = {"file_path": str(repo / "a.txt")}
+    _run_tool(sid, repo, "Edit", edit, "PreToolUse", "PostToolUse")
+    _run_tool(sid, repo, "Edit", edit, "PreToolUse", "PostToolUse")
+    _run_tool(sid, repo, "Bash", {"command": "ls"}, "PostToolUse")
+    assert _summary(sid)["tool_call_count"] == 4
+
+
+@pytest.mark.parametrize(
+    "events",
+    [("PreToolUse", "PostToolUse", "PreToolUse"), ("PreToolUse", "PreToolUse", "PostToolUse")],
+)
+def test_edit_without_outcome_is_a_gap_on_a_changed_file(tmp_path, events):
+    repo = git_repo(tmp_path)
+    target = str(repo / "a.txt")
+    sid = "sess-lost-edit-1"
+    _run_tool(sid, repo, "Edit", {"file_path": target}, *events)
+    summary = _summary(sid)
+    assert list(summary["files"]) == [target]
+    assert summary["tool_call_count"] == 1
+    assert summary["coverage"] == {
+        "complete": False,
+        "gaps": {"unconfirmed_pre": 1},
+        "unconfirmed_files": [target],
+    }
+
+
 # ---------------------------------------------------------------------------
 # 6. Failures and error responses
 # ---------------------------------------------------------------------------
