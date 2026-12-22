@@ -18,9 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from hook_helpers import REPO_ROOT, SCRIPT, git_repo, run_hook
-
-import asqav_hook
+from test_asqav_hook import REPO_ROOT, SCRIPT, asqav_hook, git_repo, run_hook
 
 
 @pytest.fixture(autouse=True)
@@ -299,6 +297,8 @@ def test_irrelevant_events_are_silent_and_unbuffered(name):
     assert result.stderr == b""
     assert asqav_hook.load_records(sid) == []
     assert not os.path.exists(asqav_hook.buffer_path(sid))
+    assert b"unhandled hook event" in run_hook({**event, "hook_event_name": "FutureHook"}).stderr
+    assert [r["hook_event_name"] for r in asqav_hook.load_records(sid)] == ["FutureHook"]
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +624,8 @@ def test_hook_never_emits_enforcement_decisions(tmp_path):
         assert b"permissionDecision" not in result.stdout
         assert b'"decision"' not in result.stdout
         assert b"hookSpecificOutput" not in result.stdout
+    gaps = [r["gap"] for n in range(3, 7) for r in asqav_hook.load_records(f"obs-{n}")]
+    assert gaps == ["denied_tool", "failed_tool", "unhandled_event", "unrecorded_tool"]
     with open(SCRIPT, encoding="utf-8") as fh:
         source = fh.read()
     assert "permissionDecision" not in source

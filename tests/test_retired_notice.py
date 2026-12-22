@@ -71,6 +71,6 @@ def test_readme_reconciles_attribution_claims():
 
 
 def test_negctl_attribution_problems_flags_an_unconditional_claim():
-    # NEGCTL: a README that promises one source for every receipt must fail the check above.
-    found = attribution_problems("Every receipt always carries claude-code-hooks.")
-    assert found == ["codex-hooks", "unknown", "incomplete", "always carries"]
+    # NEGCTL: the shipped README, less one source and with an unconditional claim, must fail the check above.
+    readme = README.read_text(encoding="utf-8").replace("codex-hooks", "")
+    assert attribution_problems(readme + "It always carries one source.") == ["codex-hooks", "always carries"]
