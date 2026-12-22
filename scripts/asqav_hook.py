@@ -9,10 +9,10 @@ the harness runs it. Identity is never inferred from a tool name: a missing,
 conflicting, or unrecognized harness identity is recorded as explicitly
 unknown/incomplete rather than defaulted.
 
-- ``PreToolUse`` (Edit/Write/NotebookEdit, Codex ``apply_patch``): hash each
-  touched file's pre-state.
-- ``PostToolUse`` (the same tools plus shell): hash each touched file's
-  post-state, or the shell command and its response.
+- ``PreToolUse``: hash the pre-state of each file an edit tool touches; for any
+  other tool, note that a call started.
+- ``PostToolUse``: hash each touched file's post-state, or the shell command and
+  its response.
 - ``Stop`` / ``SessionEnd``: aggregate the buffered tool activity and sign one
   Asqav ``protectmcp:lifecycle:code_authorship`` receipt for it, then rotate
   the buffer so nothing is ever signed twice.
@@ -25,9 +25,12 @@ Model attribution is sent under the per-harness
 ``codex-hooks`` for Codex) so it can never be read as an Asqav-verified
 attribution.
 
-Coverage gaps (denied calls, failed calls, other tool classes, unknown hook
-events) are recorded as sanitized metadata only: a gap kind plus a safe tool
-or event name, never raw payloads.
+Coverage gaps (denied calls, failed calls, calls with no outcome, other tool
+classes, unknown hook events) are recorded as sanitized metadata only: a gap
+kind plus a safe tool name, call id or event name, never raw payloads. The
+shipped configs match every tool. A call the harness does not send to hooks, or
+that a narrower matcher drops, is invisible here, so the summary only says
+whether the delivered events are free of gaps, never that coverage is complete.
 
 Privacy: the buffer stores SHA-256 hashes, file paths, and the first token of
 Bash commands (the program name). It never stores file contents, full command
@@ -381,23 +384,38 @@ def _is_failed(event: dict[str, Any], response: Any) -> bool:
     return False
 
 
+def _tool_input(event: dict[str, Any]) -> dict[str, Any]:
+    value = event.get("tool_input")
+    return value if isinstance(value, dict) else {}
+
+
+def _call(event: dict[str, Any]) -> dict[str, str]:
+    """The sanitized names that pair a started call with its outcome."""
+    return {
+        "tool_name": _safe_name(event.get("tool_name")),
+        "call_id": _safe_name(event.get("tool_use_id")),
+    }
+
+
+def _tool_gap(event: dict[str, Any], kind: str) -> None:
+    append_gap(event.get("session_id", ""), kind, **_call(event))
+
+
 def handle_pre_tool_use(event: dict[str, Any]) -> None:
     tool_name = event.get("tool_name", "")
     if _is_denied(event, None):
-        append_gap(
-            event.get("session_id", ""),
-            "denied_tool",
-            tool_name=_safe_name(tool_name),
-        )
-        return
-    if tool_name not in FILE_TOOLS | PATCH_TOOLS:
+        _tool_gap(event, "denied_tool")
         return
     cwd = event.get("cwd")
-    tool_input = event.get("tool_input")
-    if not isinstance(tool_input, dict):
-        tool_input = {}
-    paths = file_paths_from_input(tool_name, tool_input, cwd)
-    head = git_head(cwd or os.getcwd()) if paths else None
+    paths = []
+    if tool_name in FILE_TOOLS | PATCH_TOOLS:
+        paths = file_paths_from_input(tool_name, _tool_input(event), cwd)
+    if not paths:
+        append_record(
+            event.get("session_id", ""), {"ts": time.time(), "event": "pre", **_call(event)}
+        )
+        return
+    head = git_head(cwd or os.getcwd())
     for path in paths:
         append_record(
             event.get("session_id", ""),
@@ -415,28 +433,25 @@ def handle_pre_tool_use(event: dict[str, Any]) -> None:
 
 def handle_post_tool_use(event: dict[str, Any]) -> None:
     tool_name = event.get("tool_name", "")
-    tool_input = event.get("tool_input")
-    if not isinstance(tool_input, dict):
-        tool_input = {}
+    tool_input = _tool_input(event)
     response = event.get("tool_response")
     session_id = event.get("session_id", "")
-    safe_tool = _safe_name(tool_name)
     if _is_denied(event, response):
-        append_gap(session_id, "denied_tool", tool_name=safe_tool)
+        _tool_gap(event, "denied_tool")
         return
     if _is_failed(event, response):
-        append_gap(session_id, "failed_tool", tool_name=safe_tool)
+        _tool_gap(event, "failed_tool")
         return
     record: dict[str, Any] = {
         "ts": time.time(),
         "event": "post",
-        "tool_name": tool_name,
+        **_call(event),
         "cwd": event.get("cwd"),
     }
     if tool_name in FILE_TOOLS | PATCH_TOOLS:
         paths = file_paths_from_input(tool_name, tool_input, event.get("cwd"))
         if not paths:
-            append_gap(session_id, "unrecorded_tool", tool_name=safe_tool)
+            _tool_gap(event, "unrecorded_tool")
             return
         for part, path in enumerate(paths):
             append_record(
@@ -458,18 +473,14 @@ def handle_post_tool_use(event: dict[str, Any]) -> None:
         return
     # Other tool classes (Read, WebFetch, MCP tools, ...) are counted as a
     # coverage gap with a sanitized name only, never with their payloads.
-    append_gap(session_id, "unrecorded_tool", tool_name=safe_tool)
+    _tool_gap(event, "unrecorded_tool")
 
 
 UNDONE_GAPS = {"PermissionDenied": "denied_tool", "PostToolUseFailure": "failed_tool"}
 
 
 def handle_undone_tool(event: dict[str, Any]) -> None:
-    append_gap(
-        event.get("session_id", ""),
-        UNDONE_GAPS[event["hook_event_name"]],
-        tool_name=_safe_name(event.get("tool_name", "")),
-    )
+    _tool_gap(event, UNDONE_GAPS[event["hook_event_name"]])
 
 
 def build_session_summary(
@@ -484,16 +495,22 @@ def build_session_summary(
     ``files`` holds only paths with an observed post-state. A pre-state with
     no post-state of its own (for example a denied edit) is an unconfirmed
     coverage gap, also when another call changed the same path. A call that
-    touches several files counts once. ``coverage`` counts sanitized gap records so
-    incomplete observation is visible without storing raw payloads.
+    touches several files counts once. Any other call that started and has no
+    outcome (for example a refused shell command) is an ``unconfirmed_call``.
+    ``coverage`` counts sanitized gap records so incomplete observation is
+    visible without storing raw payloads.
     """
     files: dict[str, dict[str, Any]] = {}
     bash_calls: list[dict[str, Any]] = []
     gaps: dict[str, int] = {}
+    open_calls: dict[str, int] = {}
     unhandled_names: list[str] = []
     tool_call_count = 0
     for rec in records:
         event = rec.get("event")
+        call = rec.get("call_id") or rec.get("tool_name") or ""
+        if event != "pre":
+            open_calls[call] = max(0, open_calls.get(call, 0) - 1)
         if event == "gap":
             kind = rec.get("gap")
             if isinstance(kind, str) and kind:
@@ -520,6 +537,8 @@ def build_session_summary(
                     entry["post_sha256"] = rec.get("post_sha256")
                 if not rec.get("part"):
                     tool_call_count += 1
+        elif event == "pre":
+            open_calls[call] = open_calls.get(call, 0) + 1
         elif rec.get("command_sha256"):
             bash_calls.append(
                 {
@@ -538,7 +557,10 @@ def build_session_summary(
     unconfirmed = sorted(path for path, entry in files.items() if entry["open"])
     if unconfirmed:
         gaps["unconfirmed_pre"] = len(unconfirmed)
-    coverage: dict[str, Any] = {"complete": not gaps, "gaps": gaps}
+    unconfirmed_calls = sum(open_calls.values())
+    if unconfirmed_calls:
+        gaps["unconfirmed_call"] = unconfirmed_calls
+    coverage: dict[str, Any] = {"delivered_events_gap_free": not gaps, "gaps": gaps}
     if unconfirmed:
         coverage["unconfirmed_files"] = unconfirmed[:20]
     if unhandled_names:
@@ -687,7 +709,7 @@ def sign_via_sdk(body: dict[str, Any], *, api_key: str, agent_id: str) -> dict[s
 def coverage_note(summary: dict[str, Any]) -> str:
     """User-visible note when the receipt covers only part of the session."""
     coverage = summary.get("coverage") or {}
-    if coverage.get("complete", True):
+    if coverage.get("delivered_events_gap_free", True):
         return ""
     gaps = coverage.get("gaps") or {}
     note = "record coverage incomplete (" + ", ".join(

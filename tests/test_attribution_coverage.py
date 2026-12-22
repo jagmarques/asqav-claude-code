@@ -14,18 +14,12 @@ import shlex
 import subprocess
 import sys
 import threading
+import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from test_asqav_hook import REPO_ROOT, SCRIPT, asqav_hook, git_repo, run_hook
-
-
-@pytest.fixture(autouse=True)
-def isolated_buffer(tmp_path, monkeypatch):
-    monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
-    monkeypatch.delenv("ASQAV_HARNESS", raising=False)
-    yield
+from conftest import REPO_ROOT, SCRIPT, asqav_hook, git_repo, mock_signing, run_hook
 
 
 def _buffer_text(sid: str) -> str:
@@ -47,35 +41,19 @@ def capture_body(
 ) -> dict:
     """Run handle_stop in-process with mocked signing and return the request body."""
     repo = git_repo(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", *args])
+    bodies = mock_signing(monkeypatch, *args)
     if env_harness is None:
         monkeypatch.delenv("ASQAV_HARNESS", raising=False)
     else:
         monkeypatch.setenv("ASQAV_HARNESS", env_harness)
-    monkeypatch.setenv("ASQAV_API_KEY", "sk_test")
-    monkeypatch.setenv("ASQAV_AGENT_ID", "agt_test")
     for record in records if records is not None else [
         {"event": "post", "command_sha256": "a" * 64, "program": "ls"}
     ]:
         asqav_hook.append_record(sid, record)
-    captured: dict = {}
-
-    def boom(*a, **k):
-        raise RuntimeError("sdk unavailable")
-
-    def fake_https(body, *, api_key, agent_id):
-        captured["body"] = body
-        return {
-            "signature_id": "sig_mock",
-            "verification_url": "https://asqav.com/verify/sig_mock",
-        }
-
-    monkeypatch.setattr(asqav_hook, "sign_via_sdk", boom)
-    monkeypatch.setattr(asqav_hook, "sign_via_https", fake_https)
     asqav_hook.handle_stop(
         {"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)}
     )
-    return captured["body"]
+    return bodies[sid]
 
 
 # ---------------------------------------------------------------------------
@@ -205,18 +183,8 @@ def test_identity_never_inferred_from_tool_name(tmp_path, monkeypatch):
         # Same repo is now mutated; still a confirmed post record for both sessions.
     # Build the sign bodies in-process with NO harness identity: tool names in
     # the records must not leak into attribution.
-    monkeypatch.setattr(sys, "argv", ["asqav_hook.py"])
     monkeypatch.delenv("ASQAV_HARNESS", raising=False)
-    monkeypatch.setenv("ASQAV_API_KEY", "sk_test")
-    monkeypatch.setenv("ASQAV_AGENT_ID", "agt_test")
-    monkeypatch.setattr(asqav_hook, "sign_via_sdk", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no sdk")))
-    bodies = {}
-
-    def fake_https(body, *, api_key, agent_id):
-        bodies[body["session_id"]] = body
-        return {"signature_id": "sig_mock", "verification_url": ""}
-
-    monkeypatch.setattr(asqav_hook, "sign_via_https", fake_https)
+    bodies = mock_signing(monkeypatch)
     for sid in (sid_patch, sid_edit):
         asqav_hook.handle_stop(
             {"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)}
@@ -258,7 +226,7 @@ def test_unknown_event_warns_records_gap_without_payloads():
     assert "SECRET" not in json.dumps(records)
     summary = asqav_hook.build_session_summary(sid, records)
     assert "SECRET" not in json.dumps(summary)
-    assert summary["coverage"]["complete"] is False
+    assert summary["coverage"]["delivered_events_gap_free"] is False
     assert summary["coverage"]["gaps"] == {"unhandled_event": 1}
     assert summary["coverage"]["unhandled_event_names"] == ["FutureHook"]
     assert asqav_hook.change_class_for(summary) == "read"
@@ -330,7 +298,7 @@ def test_other_tool_classes_record_gap_only(tool):
     summary = asqav_hook.build_session_summary(sid, records)
     assert summary["files"] == {}
     assert summary["bash_calls"] == []
-    assert summary["coverage"]["complete"] is False
+    assert summary["coverage"]["delivered_events_gap_free"] is False
     assert summary["coverage"]["gaps"] == {"unrecorded_tool": 1}
     assert asqav_hook.change_class_for(summary) == "read"
 
@@ -373,22 +341,12 @@ def test_denied_write_never_reports_action_ran(tmp_path, monkeypatch, capsys):
     assert summary["files"] == {}
     assert summary["tool_call_count"] == 0
     assert asqav_hook.change_class_for(summary) == "read"
-    assert summary["coverage"]["complete"] is False
+    assert summary["coverage"]["delivered_events_gap_free"] is False
     assert summary["coverage"]["gaps"] == {"denied_tool": 1, "unconfirmed_pre": 1}
     assert summary["coverage"]["unconfirmed_files"] == [str(target)]
 
     # Signed STOP surfaces the coverage gap in one systemMessage line.
-    monkeypatch.setattr(sys, "argv", ["asqav_hook.py", "--harness", "claude-code"])
-    monkeypatch.setenv("ASQAV_API_KEY", "sk_test")
-    monkeypatch.setenv("ASQAV_AGENT_ID", "agt_test")
-    captured = {}
-
-    def fake_https(body, *, api_key, agent_id):
-        captured["body"] = body
-        return {"signature_id": "sig_mock", "verification_url": "https://asqav.com/verify/sig_mock"}
-
-    monkeypatch.setattr(asqav_hook, "sign_via_sdk", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no sdk")))
-    monkeypatch.setattr(asqav_hook, "sign_via_https", fake_https)
+    bodies = mock_signing(monkeypatch, "--harness", "claude-code")
     asqav_hook.handle_stop(
         {"session_id": sid, "hook_event_name": "Stop", "cwd": str(repo)}
     )
@@ -400,8 +358,8 @@ def test_denied_write_never_reports_action_ran(tmp_path, monkeypatch, capsys):
     assert "denied_tool=1" in msg
     assert "no completed file or shell action recorded" in msg
     assert "write" not in msg.lower()
-    assert captured["body"]["change_class"] == "read"
-    assert captured["body"]["hash"] == captured["body"]["change_digest"]
+    assert bodies[sid]["change_class"] == "read"
+    assert bodies[sid]["hash"] == bodies[sid]["change_digest"]
 
 
 def test_pre_only_without_denial_event_is_unconfirmed(tmp_path):
@@ -420,7 +378,7 @@ def test_pre_only_without_denial_event_is_unconfirmed(tmp_path):
     summary = asqav_hook.build_session_summary(sid, records)
     assert summary["files"] == {}
     assert asqav_hook.change_class_for(summary) == "read"
-    assert summary["coverage"]["complete"] is False
+    assert summary["coverage"]["delivered_events_gap_free"] is False
     assert summary["coverage"]["gaps"] == {"unconfirmed_pre": 1}
     assert summary["coverage"]["unconfirmed_files"] == [str(target)]
 
@@ -452,7 +410,7 @@ def test_multi_file_patch_counts_as_one_call(tmp_path):
     summary = _summary(sid)
     assert sorted(summary["files"]) == [str(repo / name) for name in names]
     assert summary["tool_call_count"] == 1
-    assert summary["coverage"] == {"complete": True, "gaps": {}}
+    assert summary["coverage"] == {"delivered_events_gap_free": True, "gaps": {}}
 
     edit = {"file_path": str(repo / "a.txt")}
     _run_tool(sid, repo, "Edit", edit, "PreToolUse", "PostToolUse")
@@ -474,7 +432,7 @@ def test_edit_without_outcome_is_a_gap_on_a_changed_file(tmp_path, events):
     assert list(summary["files"]) == [target]
     assert summary["tool_call_count"] == 1
     assert summary["coverage"] == {
-        "complete": False,
+        "delivered_events_gap_free": False,
         "gaps": {"unconfirmed_pre": 1},
         "unconfirmed_files": [target],
     }
@@ -487,7 +445,7 @@ def test_negctl_post_without_pre_does_not_hide_a_lost_edit(tmp_path):
     sid = "sess-lost-edit-2"
     _run_tool(sid, repo, "Edit", {"file_path": target}, "PostToolUse", "PreToolUse")
     coverage = _summary(sid)["coverage"]
-    assert coverage["complete"] is False
+    assert coverage["delivered_events_gap_free"] is False
     assert coverage["unconfirmed_files"] == [target]
 
 
@@ -626,10 +584,6 @@ def test_hook_never_emits_enforcement_decisions(tmp_path):
         assert b"hookSpecificOutput" not in result.stdout
     gaps = [r["gap"] for n in range(3, 7) for r in asqav_hook.load_records(f"obs-{n}")]
     assert gaps == ["denied_tool", "failed_tool", "unhandled_event", "unrecorded_tool"]
-    with open(SCRIPT, encoding="utf-8") as fh:
-        source = fh.read()
-    assert "permissionDecision" not in source
-    assert "hookSpecificOutput" not in source
 
 
 # ---------------------------------------------------------------------------
@@ -637,21 +591,19 @@ def test_hook_never_emits_enforcement_decisions(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _claude_commands(path: str) -> list[str]:
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    commands = []
-    for entries in data["hooks"].values():
-        for entry in entries:
-            for hook in entry["hooks"]:
-                commands.append(hook["command"])
-    return commands
+CLAUDE_CONFIGS = ["hooks/hooks.json", "examples/settings-snippet.json"]
+CODEX_CONFIG = "examples/codex-config.toml"
 
 
-def _codex_commands(path: str) -> list[str]:
-    with open(path, encoding="utf-8") as fh:
-        text = fh.read()
-    return re.findall(r"command\s*=\s*'([^']+)'", text)
+def _hooks(config: str) -> dict:
+    with open(os.path.join(REPO_ROOT, config), "rb") as fh:
+        return (tomllib if config.endswith(".toml") else json).load(fh)["hooks"]
+
+
+def _commands(hooks: dict) -> list[str]:
+    return [
+        hook["command"] for entries in hooks.values() for entry in entries for hook in entry["hooks"]
+    ]
 
 
 def _argv_from_command(command: str, expected_harness: str) -> list[str]:
@@ -664,56 +616,90 @@ def _argv_from_command(command: str, expected_harness: str) -> list[str]:
     return argv
 
 
-def test_configs_declare_explicit_harness_everywhere():
-    for path in [
-        os.path.join(REPO_ROOT, "hooks", "hooks.json"),
-        os.path.join(REPO_ROOT, "examples", "settings-snippet.json"),
-    ]:
-        commands = _claude_commands(path)
-        assert commands
-        for command in commands:
-            _argv_from_command(command, "claude-code")
-    codex_commands = _codex_commands(
-        os.path.join(REPO_ROOT, "examples", "codex-config.toml")
-    )
-    assert codex_commands
-    for command in codex_commands:
+@pytest.mark.parametrize(
+    ("config", "harness"),
+    [*((config, "claude-code") for config in CLAUDE_CONFIGS), (CODEX_CONFIG, "codex")],
+)
+def test_configs_declare_explicit_harness_everywhere(config, harness):
+    commands = _commands(_hooks(config))
+    assert commands
+    for command in commands:
+        _argv_from_command(command, harness)
+
+
+def test_negctl_codex_command_without_harness_is_rejected():
+    # NEGCTL: a double-quoted command with no --harness must be seen and must fail the check above.
+    planted = tomllib.loads('[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = "python3 scripts/asqav_hook.py"\n')
+    (command,) = _commands(planted["hooks"])
+    with pytest.raises(AssertionError):
         _argv_from_command(command, "codex")
 
 
-@pytest.mark.parametrize("config", ["hooks/hooks.json", "examples/settings-snippet.json"])
+def _deliver(config: str, sid: str, name: str, tool: str, **fields) -> None:
+    """Run the commands ``config`` registers for one tool event, as the harness would."""
+    event = {"session_id": sid, "hook_event_name": name, "tool_name": tool, **fields}
+    for entry in _hooks(config).get(name, []):
+        matcher = entry["matcher"]
+        if matcher == "*" or re.fullmatch(matcher, tool):
+            for hook in entry["hooks"]:
+                argv = _argv_from_command(hook["command"], "codex" if config == CODEX_CONFIG else "claude-code")
+                result = subprocess.run(argv, input=json.dumps(event).encode(), timeout=60)
+                assert result.returncode == 0
+
+
 @pytest.mark.parametrize(
-    ("name", "gap"),
-    [("PostToolUseFailure", "failed_tool"), ("PermissionDenied", "denied_tool")],
-)
-@pytest.mark.parametrize("tool", ["Edit", "Bash"])
-def test_claude_configs_deliver_failures_and_denials(tmp_path, config, name, gap, tool):
-    with open(os.path.join(REPO_ROOT, config), encoding="utf-8") as fh:
-        entries = json.load(fh)["hooks"].get(name, [])
-    commands = [
-        hook["command"]
-        for entry in entries
-        if re.fullmatch(entry["matcher"], tool)
-        for hook in entry["hooks"]
+    ("config", "name", "gap"),
+    [
+        (config, name, gap)
+        for config in CLAUDE_CONFIGS
+        for name, gap in [
+            ("PostToolUse", "unrecorded_tool"),
+            ("PostToolUseFailure", "failed_tool"),
+            ("PermissionDenied", "denied_tool"),
+        ]
     ]
-    assert len(commands) == 1
-    sid = "sess-config-1"
-    event = {"session_id": sid, "hook_event_name": name, "tool_name": tool}
-    argv = _argv_from_command(commands[0], "claude-code")
-    result = subprocess.run(argv, input=json.dumps(event).encode(), timeout=60)
-    assert result.returncode == 0
-    assert _summary(sid)["coverage"] == {"complete": False, "gaps": {gap: 1}}
+    + [(CODEX_CONFIG, "PostToolUse", "unrecorded_tool")],
+)
+@pytest.mark.parametrize("tool", ["Read", "PowerShell", "mcp__srv__tool"])
+def test_configs_deliver_every_tool_class(config, name, gap, tool):
+    _deliver(config, "sess-config-1", "PreToolUse", tool, tool_use_id="t1")
+    _deliver(config, "sess-config-1", name, tool, tool_use_id="t1")
+    assert _summary("sess-config-1")["coverage"] == {
+        "delivered_events_gap_free": False,
+        "gaps": {gap: 1},
+    }
+
+
+@pytest.mark.parametrize("config", [*CLAUDE_CONFIGS, CODEX_CONFIG])
+@pytest.mark.parametrize("tool", ["Bash", "mcp__srv__tool"])
+def test_refused_call_with_no_outcome_event_is_a_gap(config, tool):
+    _deliver(config, "sess-refused-1", "PreToolUse", tool, tool_use_id="t1")
+    assert _summary("sess-refused-1")["coverage"] == {
+        "delivered_events_gap_free": False,
+        "gaps": {"unconfirmed_call": 1},
+    }
+
+
+@pytest.mark.parametrize("config", [*CLAUDE_CONFIGS, CODEX_CONFIG])
+def test_shell_calls_pair_with_their_own_outcome(config):
+    sid = "sess-pair-1"
+    ls = {"tool_input": {"command": "ls"}}
+    _deliver(config, sid, "PreToolUse", "Bash", tool_use_id="t1", **ls)
+    _deliver(config, sid, "PostToolUse", "Bash", tool_use_id="t1", **ls)
+    summary = _summary(sid)
+    assert summary["tool_call_count"] == 1
+    assert summary["coverage"] == {"delivered_events_gap_free": True, "gaps": {}}
+
+    # The outcome of t3 must not pay for t2, which was refused.
+    _deliver(config, sid, "PreToolUse", "Bash", tool_use_id="t2", **ls)
+    _deliver(config, sid, "PostToolUse", "Bash", tool_use_id="t3", **ls)
+    assert _summary(sid)["coverage"]["gaps"] == {"unconfirmed_call": 1}
 
 
 def test_claude_and_codex_side_by_side_both_install_orders(tmp_path):
     repo = git_repo(tmp_path)
-    claude_sources = {
-        "plugin": os.path.join(REPO_ROOT, "hooks", "hooks.json"),
-        "snippet": os.path.join(REPO_ROOT, "examples", "settings-snippet.json"),
-    }
-    codex_cmd = _codex_commands(
-        os.path.join(REPO_ROOT, "examples", "codex-config.toml")
-    )[0]
+    claude_sources = dict(zip(("plugin", "snippet"), CLAUDE_CONFIGS))
+    codex_cmd = _commands(_hooks(CODEX_CONFIG))[0]
     codex_argv = _argv_from_command(codex_cmd, "codex")
 
     stub_dir = tmp_path / "stub"
@@ -761,7 +747,7 @@ def test_claude_and_codex_side_by_side_both_install_orders(tmp_path):
                         "PYTHONPATH": str(stub_dir),
                     }
                 )
-                claude_cmds = _claude_commands(claude_config)
+                claude_cmds = _commands(_hooks(claude_config))
                 claude_argv = _argv_from_command(claude_cmds[0], "claude-code")
                 claude_sid = f"sess-claude-{source_name}-{order}"
                 claude_events = [

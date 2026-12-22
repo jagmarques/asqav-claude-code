@@ -14,46 +14,7 @@ import sys
 
 import pytest
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(REPO_ROOT, "scripts", "asqav_hook.py")
-sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
-
-import asqav_hook  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def isolated_buffer(tmp_path, monkeypatch):
-    monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
-    monkeypatch.delenv("ASQAV_HARNESS", raising=False)
-    yield
-
-
-def run_hook(
-    event: dict, env_overrides: dict | None = None, args: tuple[str, ...] = ()
-) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env.pop("ASQAV_HARNESS", None)
-    env.update(env_overrides or {})
-    return subprocess.run(
-        [sys.executable, SCRIPT, *args],
-        input=json.dumps(event).encode("utf-8"),
-        capture_output=True,
-        env=env,
-        timeout=60,
-    )
-
-
-def git_repo(tmp_path):
-    repo = tmp_path / "repo"
-    if not repo.exists():
-        repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
-        (repo / "a.txt").write_text("hello\n")
-        subprocess.run(["git", "add", "."], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
-    return repo
+from conftest import SCRIPT, asqav_hook, git_repo, run_hook
 
 
 # ---------------------------------------------------------------------------
@@ -392,19 +353,7 @@ def test_broken_sdk_falls_back_to_https(monkeypatch, capsys):
 # OpenAI Codex: same hook protocol, apply_patch edits, argv shell commands
 # ---------------------------------------------------------------------------
 
-CODEX = ["--harness", "codex"]
-
-
-def run_codex_hook(event: dict) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env.pop("ASQAV_HARNESS", None)
-    return subprocess.run(
-        [sys.executable, SCRIPT, *CODEX],
-        input=json.dumps(event).encode("utf-8"),
-        capture_output=True,
-        env=env,
-        timeout=60,
-    )
+CODEX = ("--harness", "codex")
 
 
 def test_codex_apply_patch_hashes_every_touched_file(tmp_path):
@@ -424,10 +373,10 @@ def test_codex_apply_patch_hashes_every_touched_file(tmp_path):
         "cwd": str(repo),
         "tool_input": {"command": patch},
     }
-    assert run_codex_hook(pre).returncode == 0
+    assert run_hook(pre, args=CODEX).returncode == 0
     (repo / "a.txt").write_text("bye\n")
     (repo / "b.txt").write_text("new\n")
-    assert run_codex_hook(dict(pre, hook_event_name="PostToolUse", tool_response="ok")).returncode == 0
+    assert run_hook(dict(pre, hook_event_name="PostToolUse", tool_response="ok"), args=CODEX).returncode == 0
 
     summary = asqav_hook.build_session_summary(sid, asqav_hook.load_records(sid))
     files = {os.path.basename(p): v for p, v in summary["files"].items()}
@@ -454,7 +403,7 @@ def test_codex_shell_argv_is_hashed_never_stored(tmp_path):
         "tool_input": {"command": ["bash", "-lc", "curl -H 'token: s3cret' x"]},
         "tool_response": "done",
     }
-    assert run_codex_hook(event).returncode == 0
+    assert run_hook(event, args=CODEX).returncode == 0
     raw = open(asqav_hook.buffer_path(sid), encoding="utf-8").read()
     assert "s3cret" not in raw
     record = asqav_hook.load_records(sid)[0]
