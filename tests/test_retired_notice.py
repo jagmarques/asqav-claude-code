@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README = REPO_ROOT / "README.md"
 MANIFEST = REPO_ROOT / ".claude-plugin" / "plugin.json"
@@ -58,3 +60,29 @@ def test_negctl_problems_flags_every_missing_notice_part():
     assert "asondy relay" in found
     assert "producer-asserted" in found
     assert "Retired" in found
+
+
+ATTRIBUTION_NEEDLES = (
+    "claude-code-hooks",
+    "codex-hooks",
+    "unknown-hooks",
+    "attribution_status: incomplete",
+    "attribution_status: unknown",
+)
+
+
+def attribution_problems(readme: str) -> list[str]:
+    text = readme.lower()
+    found = [n for n in ATTRIBUTION_NEEDLES if n not in text]
+    return found + [n for n in ("always carries",) if n in text]
+
+
+def test_readme_reconciles_attribution_claims():
+    assert attribution_problems(README.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("needle", ATTRIBUTION_NEEDLES)
+def test_negctl_attribution_problems_flags_each_missing_part(needle):
+    # NEGCTL: the shipped README, less one part and with an unconditional claim, must fail the check above.
+    readme = README.read_text(encoding="utf-8").replace(needle, "")
+    assert attribution_problems(readme + "It always carries one source.") == [needle, "always carries"]

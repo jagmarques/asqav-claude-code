@@ -2,11 +2,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\"",
+            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 15
           }
         ]
@@ -14,11 +14,35 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\"",
+            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\" --harness claude-code",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\" --harness claude-code",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 15
           }
         ]
@@ -29,7 +53,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\"",
+            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 60
           }
         ]
@@ -40,7 +64,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\"",
+            "command": "python3 \"/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py\" --harness claude-code",
             "timeout": 60
           }
         ]

@@ -14,41 +14,7 @@ import sys
 
 import pytest
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(REPO_ROOT, "scripts", "asqav_hook.py")
-sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
-
-import asqav_hook  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def isolated_buffer(tmp_path, monkeypatch):
-    monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
-    yield
-
-
-def run_hook(event: dict, env_overrides: dict | None = None) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env.update(env_overrides or {})
-    return subprocess.run(
-        [sys.executable, SCRIPT],
-        input=json.dumps(event).encode("utf-8"),
-        capture_output=True,
-        env=env,
-        timeout=60,
-    )
-
-
-def git_repo(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
-    (repo / "a.txt").write_text("hello\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
-    return repo
+from conftest import SCRIPT, asqav_hook, git_repo, mock_signing, run_hook
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +72,8 @@ def test_bash_records_hash_never_the_command_line(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_sign_request_matches_code_authorship_wire_surface(tmp_path):
+def test_sign_request_matches_code_authorship_wire_surface(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASQAV_HARNESS", "claude-code")
     repo = git_repo(tmp_path)
     sid = "sess-wire-1"
     records = [
@@ -136,10 +103,82 @@ def test_sign_request_matches_code_authorship_wire_surface(tmp_path):
     # authored_by must carry attestation_source so the model attribution is
     # never read as Asqav-verified.
     assert body["authored_by"]["attestation_source"] == "claude-code-hooks"
+    assert body["authored_by"]["attribution_status"] == "complete"
     assert body["change_class"] == "write"
     # change_digest is re-derivable from the canonical summary bytes
     canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode()
     assert hex_part == hashlib.sha256(canonical).hexdigest()
+
+
+def test_negctl_sign_request_without_harness_is_not_claude_code(tmp_path, monkeypatch):
+    # NEGCTL: the same request with no harness claim must not carry the claude-code source.
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py"])
+    body = asqav_hook.build_sign_request(
+        summary=asqav_hook.build_session_summary("sess-wire-2", []),
+        agent_id="agt_test",
+        cwd=str(git_repo(tmp_path)),
+        session_id="sess-wire-2",
+    )
+    assert body["authored_by"]["attestation_source"] == "unknown-hooks"
+    assert body["authored_by"]["attribution_status"] == "incomplete"
+
+
+FAKE_LOGIN = "someone:not-a-real-token"
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        (f"https://{FAKE_LOGIN}@example.invalid/a/b.git", "https://example.invalid/a/b.git"),
+        ("https://not-a-real-token@example.invalid/a/b.git", "https://example.invalid/a/b.git"),
+        (f"https://{FAKE_LOGIN}@x@example.invalid:8443/a/b", "https://example.invalid:8443/a/b"),
+        (f"ssh://{FAKE_LOGIN}@example.invalid/a/b.git", "ssh://example.invalid/a/b.git"),
+        (f"https://{'x' * 300}@example.invalid/a/b.git", "https://example.invalid/a/b.git"),
+    ],
+)
+def test_repo_ref_drops_the_user_info_of_a_url(tmp_path, monkeypatch, source, url, sent):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, url)
+    assert asqav_hook.repo_ref(str(repo)) == sent
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "git@example.invalid:a/b.git",
+        "https://example.invalid/a/b.git",
+        "https://example.invalid/@scope/b.git",
+        "/srv/git/a@b/c.git",
+    ],
+)
+def test_negctl_repo_ref_without_user_info_is_sent_unchanged(tmp_path, monkeypatch, source, ref):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, ref)
+    assert asqav_hook.repo_ref(str(repo)) == ref
+
+
+def _name_repo(monkeypatch, repo, source: str, ref: str) -> None:
+    monkeypatch.delenv("ASQAV_REPO_REF", raising=False)
+    if source == "env":
+        monkeypatch.setenv("ASQAV_REPO_REF", ref)
+    else:
+        subprocess.run(["git", "remote", "add", "origin", ref], cwd=repo, check=True)
+
+
+def test_read_only_turn_signs_no_origin_token(tmp_path, monkeypatch):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, "origin", f"https://{FAKE_LOGIN}@example.invalid/a/b.git")
+    sid = "sess-read-only-origin"
+    event = {"session_id": sid, "tool_name": "Read", "cwd": str(repo), "tool_input": {}}
+    for name in ("PreToolUse", "PostToolUse"):
+        assert run_hook(dict(event, hook_event_name=name)).returncode == 0
+    bodies = mock_signing(monkeypatch, "--harness", "claude-code")
+    asqav_hook.handle_stop(dict(event, hook_event_name="Stop"))
+    assert bodies[sid]["change_class"] == "read"
+    assert bodies[sid]["repo_ref"] == "https://example.invalid/a/b.git"
+    assert "not-a-real-token" not in json.dumps(bodies[sid])
 
 
 def test_sign_request_none_outside_git_repo(tmp_path):
@@ -372,17 +411,7 @@ def test_broken_sdk_falls_back_to_https(monkeypatch, capsys):
 # OpenAI Codex: same hook protocol, apply_patch edits, argv shell commands
 # ---------------------------------------------------------------------------
 
-CODEX = ["--harness", "codex"]
-
-
-def run_codex_hook(event: dict) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, SCRIPT, *CODEX],
-        input=json.dumps(event).encode("utf-8"),
-        capture_output=True,
-        env=os.environ.copy(),
-        timeout=60,
-    )
+CODEX = ("--harness", "codex")
 
 
 def test_codex_apply_patch_hashes_every_touched_file(tmp_path):
@@ -402,10 +431,10 @@ def test_codex_apply_patch_hashes_every_touched_file(tmp_path):
         "cwd": str(repo),
         "tool_input": {"command": patch},
     }
-    assert run_codex_hook(pre).returncode == 0
+    assert run_hook(pre, args=CODEX).returncode == 0
     (repo / "a.txt").write_text("bye\n")
     (repo / "b.txt").write_text("new\n")
-    assert run_codex_hook(dict(pre, hook_event_name="PostToolUse", tool_response="ok")).returncode == 0
+    assert run_hook(dict(pre, hook_event_name="PostToolUse", tool_response="ok"), args=CODEX).returncode == 0
 
     summary = asqav_hook.build_session_summary(sid, asqav_hook.load_records(sid))
     files = {os.path.basename(p): v for p, v in summary["files"].items()}
@@ -432,7 +461,7 @@ def test_codex_shell_argv_is_hashed_never_stored(tmp_path):
         "tool_input": {"command": ["bash", "-lc", "curl -H 'token: s3cret' x"]},
         "tool_response": "done",
     }
-    assert run_codex_hook(event).returncode == 0
+    assert run_hook(event, args=CODEX).returncode == 0
     raw = open(asqav_hook.buffer_path(sid), encoding="utf-8").read()
     assert "s3cret" not in raw
     record = asqav_hook.load_records(sid)[0]
@@ -455,7 +484,11 @@ def test_harness_env_selects_codex(monkeypatch):
     monkeypatch.setenv("ASQAV_HARNESS", "codex")
     assert asqav_hook.harness()["tool"] == "codex"
     monkeypatch.delenv("ASQAV_HARNESS")
-    assert asqav_hook.harness()["tool"] == "claude-code"
+    missing = asqav_hook.harness()
+    assert missing["tool"] == "unknown"
+    assert missing["attestation_source"] == "unknown-hooks"
+    assert missing["attribution_status"] == "incomplete"
+    assert missing["attribution_reason"] == "missing-harness-identity"
 
 
 def test_api_base_rejects_remote_http(monkeypatch):

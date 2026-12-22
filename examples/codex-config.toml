@@ -2,7 +2,7 @@
 # trusted <repo>/.codex/config.toml) and set the absolute script path.
 
 [[hooks.PreToolUse]]
-matcher = "^(apply_patch|Edit|Write)$"
+matcher = "*"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
@@ -10,7 +10,7 @@ command = 'python3 "/absolute/path/to/asqav-claude-code/scripts/asqav_hook.py" -
 timeout = 15
 
 [[hooks.PostToolUse]]
-matcher = "^(apply_patch|Edit|Write|Bash)$"
+matcher = "*"
 
 [[hooks.PostToolUse.hooks]]
 type = "command"
