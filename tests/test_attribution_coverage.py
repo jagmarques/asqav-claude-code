@@ -698,6 +698,30 @@ def test_configs_declare_explicit_harness_everywhere():
         _argv_from_command(command, "codex")
 
 
+@pytest.mark.parametrize("config", ["hooks/hooks.json", "examples/settings-snippet.json"])
+@pytest.mark.parametrize(
+    ("name", "gap"),
+    [("PostToolUseFailure", "failed_tool"), ("PermissionDenied", "denied_tool")],
+)
+@pytest.mark.parametrize("tool", ["Edit", "Bash"])
+def test_claude_configs_deliver_failures_and_denials(tmp_path, config, name, gap, tool):
+    with open(os.path.join(REPO_ROOT, config), encoding="utf-8") as fh:
+        entries = json.load(fh)["hooks"].get(name, [])
+    commands = [
+        hook["command"]
+        for entry in entries
+        if re.fullmatch(entry["matcher"], tool)
+        for hook in entry["hooks"]
+    ]
+    assert len(commands) == 1
+    sid = "sess-config-1"
+    event = {"session_id": sid, "hook_event_name": name, "tool_name": tool}
+    argv = _argv_from_command(commands[0], "claude-code")
+    result = subprocess.run(argv, input=json.dumps(event).encode(), timeout=60)
+    assert result.returncode == 0
+    assert _summary(sid)["coverage"] == {"complete": False, "gaps": {gap: 1}}
+
+
 def test_claude_and_codex_side_by_side_both_install_orders(tmp_path):
     repo = git_repo(tmp_path)
     claude_sources = {
