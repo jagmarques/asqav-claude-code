@@ -14,11 +14,9 @@ import sys
 
 import pytest
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(REPO_ROOT, "scripts", "asqav_hook.py")
-sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
+from hook_helpers import SCRIPT, git_repo, run_hook
 
-import asqav_hook  # noqa: E402
+import asqav_hook
 
 
 @pytest.fixture(autouse=True)
@@ -26,31 +24,6 @@ def isolated_buffer(tmp_path, monkeypatch):
     monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
     monkeypatch.delenv("ASQAV_HARNESS", raising=False)
     yield
-
-
-def run_hook(event: dict, env_overrides: dict | None = None) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env.pop("ASQAV_HARNESS", None)
-    env.update(env_overrides or {})
-    return subprocess.run(
-        [sys.executable, SCRIPT],
-        input=json.dumps(event).encode("utf-8"),
-        capture_output=True,
-        env=env,
-        timeout=60,
-    )
-
-
-def git_repo(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
-    (repo / "a.txt").write_text("hello\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
-    return repo
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +117,19 @@ def test_sign_request_matches_code_authorship_wire_surface(tmp_path, monkeypatch
     # change_digest is re-derivable from the canonical summary bytes
     canonical = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode()
     assert hex_part == hashlib.sha256(canonical).hexdigest()
+
+
+def test_negctl_sign_request_without_harness_is_not_claude_code(tmp_path, monkeypatch):
+    # NEGCTL: the same request with no harness claim must not carry the claude-code source.
+    monkeypatch.setattr(sys, "argv", ["asqav_hook.py"])
+    body = asqav_hook.build_sign_request(
+        summary=asqav_hook.build_session_summary("sess-wire-2", []),
+        agent_id="agt_test",
+        cwd=str(git_repo(tmp_path)),
+        session_id="sess-wire-2",
+    )
+    assert body["authored_by"]["attestation_source"] == "unknown-hooks"
+    assert body["authored_by"]["attribution_status"] == "incomplete"
 
 
 def test_sign_request_none_outside_git_repo(tmp_path):

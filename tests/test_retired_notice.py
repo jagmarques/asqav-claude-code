@@ -60,8 +60,17 @@ def test_negctl_problems_flags_every_missing_notice_part():
     assert "Retired" in found
 
 
+def attribution_problems(readme: str) -> list[str]:
+    text = readme.lower()
+    found = [n for n in ("claude-code-hooks", "codex-hooks", "unknown", "incomplete") if n not in text]
+    return found + [n for n in ("always carries",) if n in text]
+
+
 def test_readme_reconciles_attribution_claims():
-    text = README.read_text(encoding="utf-8").lower()
-    for needle in ("claude-code-hooks", "codex-hooks", "unknown", "incomplete"):
-        assert needle in text, needle
-    assert "always carries" not in text
+    assert attribution_problems(README.read_text(encoding="utf-8")) == []
+
+
+def test_negctl_attribution_problems_flags_an_unconditional_claim():
+    # NEGCTL: a README that promises one source for every receipt must fail the check above.
+    found = attribution_problems("Every receipt always carries claude-code-hooks.")
+    assert found == ["codex-hooks", "unknown", "incomplete", "always carries"]

@@ -461,18 +461,13 @@ def handle_post_tool_use(event: dict[str, Any]) -> None:
     append_gap(session_id, "unrecorded_tool", tool_name=safe_tool)
 
 
-def handle_permission_denied(event: dict[str, Any]) -> None:
-    append_gap(
-        event.get("session_id", ""),
-        "denied_tool",
-        tool_name=_safe_name(event.get("tool_name", "")),
-    )
+UNDONE_GAPS = {"PermissionDenied": "denied_tool", "PostToolUseFailure": "failed_tool"}
 
 
-def handle_post_tool_use_failure(event: dict[str, Any]) -> None:
+def handle_undone_tool(event: dict[str, Any]) -> None:
     append_gap(
         event.get("session_id", ""),
-        "failed_tool",
+        UNDONE_GAPS[event["hook_event_name"]],
         tool_name=_safe_name(event.get("tool_name", "")),
     )
 
@@ -807,8 +802,8 @@ def handle_stop(event: dict[str, Any]) -> None:
 HANDLERS = {
     "PreToolUse": handle_pre_tool_use,
     "PostToolUse": handle_post_tool_use,
-    "PostToolUseFailure": handle_post_tool_use_failure,
-    "PermissionDenied": handle_permission_denied,
+    "PostToolUseFailure": handle_undone_tool,
+    "PermissionDenied": handle_undone_tool,
     "Stop": handle_stop,
     "SessionEnd": handle_stop,
 }

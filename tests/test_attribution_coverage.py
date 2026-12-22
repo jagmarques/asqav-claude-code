@@ -18,11 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPT = os.path.join(REPO_ROOT, "scripts", "asqav_hook.py")
-sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
+from hook_helpers import REPO_ROOT, SCRIPT, git_repo, run_hook
 
-import asqav_hook  # noqa: E402
+import asqav_hook
 
 
 @pytest.fixture(autouse=True)
@@ -30,34 +28,6 @@ def isolated_buffer(tmp_path, monkeypatch):
     monkeypatch.setenv("ASQAV_BUFFER_DIR", str(tmp_path / "buffers"))
     monkeypatch.delenv("ASQAV_HARNESS", raising=False)
     yield
-
-
-def run_hook(
-    event: dict, env_overrides: dict | None = None, args: tuple[str, ...] = ()
-) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env.pop("ASQAV_HARNESS", None)
-    env.update(env_overrides or {})
-    return subprocess.run(
-        [sys.executable, SCRIPT, *args],
-        input=json.dumps(event).encode("utf-8"),
-        capture_output=True,
-        env=env,
-        timeout=60,
-    )
-
-
-def git_repo(tmp_path):
-    repo = tmp_path / "repo"
-    if not repo.exists():
-        repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
-        (repo / "a.txt").write_text("hello\n")
-        subprocess.run(["git", "add", "."], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
-    return repo
 
 
 def _buffer_text(sid: str) -> str:
@@ -510,6 +480,17 @@ def test_edit_without_outcome_is_a_gap_on_a_changed_file(tmp_path, events):
     }
 
 
+def test_negctl_post_without_pre_does_not_hide_a_lost_edit(tmp_path):
+    # NEGCTL: a post with no pre must not pay for the edit that is lost after it.
+    repo = git_repo(tmp_path)
+    target = str(repo / "a.txt")
+    sid = "sess-lost-edit-2"
+    _run_tool(sid, repo, "Edit", {"file_path": target}, "PostToolUse", "PreToolUse")
+    coverage = _summary(sid)["coverage"]
+    assert coverage["complete"] is False
+    assert coverage["unconfirmed_files"] == [target]
+
+
 # ---------------------------------------------------------------------------
 # 6. Failures and error responses
 # ---------------------------------------------------------------------------
@@ -740,7 +721,7 @@ def test_claude_and_codex_side_by_side_both_install_orders(tmp_path):
     captured: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             captured.append(body)
