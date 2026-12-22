@@ -606,33 +606,34 @@ def _commands(hooks: dict) -> list[str]:
     ]
 
 
-def _argv_from_command(command: str, expected_harness: str) -> list[str]:
+def _argv_from_command(command: str) -> list[str]:
     argv = shlex.split(command)
     assert argv[0] == "python3", command
     argv[0] = sys.executable
-    assert "--harness" in argv
-    assert argv[argv.index("--harness") + 1] == expected_harness
-    argv = [SCRIPT if token.endswith("scripts/asqav_hook.py") else token for token in argv]
-    return argv
+    return [SCRIPT if token.endswith("scripts/asqav_hook.py") else token for token in argv]
+
+
+def _identities(monkeypatch, hooks: dict) -> list[str]:
+    """The harness the hook reports for each registered command."""
+    found = []
+    for command in _commands(hooks):
+        monkeypatch.setattr(sys, "argv", _argv_from_command(command)[1:])
+        found.append(asqav_hook.harness()["tool"])
+    return found
 
 
 @pytest.mark.parametrize(
     ("config", "harness"),
     [*((config, "claude-code") for config in CLAUDE_CONFIGS), (CODEX_CONFIG, "codex")],
 )
-def test_configs_declare_explicit_harness_everywhere(config, harness):
-    commands = _commands(_hooks(config))
-    assert commands
-    for command in commands:
-        _argv_from_command(command, harness)
+def test_configs_declare_explicit_harness_everywhere(monkeypatch, config, harness):
+    assert set(_identities(monkeypatch, _hooks(config))) == {harness}
 
 
-def test_negctl_codex_command_without_harness_is_rejected():
-    # NEGCTL: a double-quoted command with no --harness must be seen and must fail the check above.
+def test_negctl_codex_command_without_harness_has_no_identity(monkeypatch):
+    # NEGCTL: a double-quoted command with no --harness must be seen and must not count as a known harness.
     planted = tomllib.loads('[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = "python3 scripts/asqav_hook.py"\n')
-    (command,) = _commands(planted["hooks"])
-    with pytest.raises(AssertionError):
-        _argv_from_command(command, "codex")
+    assert _identities(monkeypatch, planted["hooks"]) == ["unknown"]
 
 
 def _deliver(config: str, sid: str, name: str, tool: str, **fields) -> None:
@@ -642,7 +643,7 @@ def _deliver(config: str, sid: str, name: str, tool: str, **fields) -> None:
         matcher = entry["matcher"]
         if matcher == "*" or re.fullmatch(matcher, tool):
             for hook in entry["hooks"]:
-                argv = _argv_from_command(hook["command"], "codex" if config == CODEX_CONFIG else "claude-code")
+                argv = _argv_from_command(hook["command"])
                 result = subprocess.run(argv, input=json.dumps(event).encode(), timeout=60)
                 assert result.returncode == 0
 
@@ -700,7 +701,7 @@ def test_claude_and_codex_side_by_side_both_install_orders(tmp_path):
     repo = git_repo(tmp_path)
     claude_sources = dict(zip(("plugin", "snippet"), CLAUDE_CONFIGS))
     codex_cmd = _commands(_hooks(CODEX_CONFIG))[0]
-    codex_argv = _argv_from_command(codex_cmd, "codex")
+    codex_argv = _argv_from_command(codex_cmd)
 
     stub_dir = tmp_path / "stub"
     stub_dir.mkdir()
@@ -748,7 +749,7 @@ def test_claude_and_codex_side_by_side_both_install_orders(tmp_path):
                     }
                 )
                 claude_cmds = _commands(_hooks(claude_config))
-                claude_argv = _argv_from_command(claude_cmds[0], "claude-code")
+                claude_argv = _argv_from_command(claude_cmds[0])
                 claude_sid = f"sess-claude-{source_name}-{order}"
                 claude_events = [
                     {

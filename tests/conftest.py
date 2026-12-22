@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -13,7 +14,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO_ROOT, "scripts", "asqav_hook.py")
 sys.path.insert(0, os.path.join(REPO_ROOT, "scripts"))
 
-import asqav_hook  # noqa: E402
+asqav_hook = importlib.import_module("asqav_hook")
 
 
 @pytest.fixture(autouse=True)
