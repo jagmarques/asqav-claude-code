@@ -34,7 +34,9 @@ whether the delivered events are free of gaps, never that coverage is complete.
 
 Privacy: the buffer stores SHA-256 hashes, file paths, and the first token of
 Bash commands (the program name). It never stores file contents, full command
-lines, or command output, so secrets in either never leave the machine.
+lines, or command output, so secrets in either never leave the machine. The
+receipt names the repository by its origin URL (or ``ASQAV_REPO_REF``) with any
+user name, password or token removed from the URL.
 
 FAIL OPEN: this hook is evidence, not a gate. Any failure (no API key, API
 down, malformed input) prints a one-line warning and exits 0 so the Claude
@@ -72,6 +74,8 @@ HARNESSES = {
     "codex": {"tool": "codex", "attestation_source": "codex-hooks"},
 }
 UNKNOWN_HARNESS = {"tool": "unknown", "attestation_source": "unknown-hooks"}
+# User name, password or token in front of a URL's host.
+URL_USER_INFO_RE = re.compile(r"://[^/]*@")
 # The api.asqav.com edge rejects bare Python-urllib UAs (Cloudflare error
 # 1010), so identify with a real product token like the asqav SDK does.
 USER_AGENT = f"asqav-claude-code/{__version__} (+https://www.asqav.com)"
@@ -237,11 +241,11 @@ def git_head(cwd: str) -> str | None:
 
 
 def repo_ref(cwd: str) -> str | None:
+    """The repository the receipt names, without the user info of a URL."""
     ref = os.environ.get("ASQAV_REPO_REF") or _git(cwd, "remote", "get-url", "origin")
     if not ref:
-        toplevel = _git(cwd, "rev-parse", "--show-toplevel")
-        ref = toplevel
-    return ref[:256] if ref else None
+        ref = _git(cwd, "rev-parse", "--show-toplevel")
+    return URL_USER_INFO_RE.sub("://", ref)[:256] if ref else None
 
 
 def _harness_claims() -> list[str]:
