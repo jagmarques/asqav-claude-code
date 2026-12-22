@@ -613,12 +613,13 @@ def _argv_from_command(command: str) -> list[str]:
     return [SCRIPT if token.endswith("scripts/asqav_hook.py") else token for token in argv]
 
 
-def _identities(monkeypatch, hooks: dict) -> list[str]:
-    """The harness the hook reports for each registered command."""
+def _identities(monkeypatch, hooks: dict) -> list[tuple]:
+    """The harness and attribution status the hook reports for each registered command."""
     found = []
     for command in _commands(hooks):
         monkeypatch.setattr(sys, "argv", _argv_from_command(command)[1:])
-        found.append(asqav_hook.harness()["tool"])
+        source = asqav_hook.harness()
+        found.append((source["tool"], source.get("attribution_status")))
     return found
 
 
@@ -627,13 +628,13 @@ def _identities(monkeypatch, hooks: dict) -> list[str]:
     [*((config, "claude-code") for config in CLAUDE_CONFIGS), (CODEX_CONFIG, "codex")],
 )
 def test_configs_declare_explicit_harness_everywhere(monkeypatch, config, harness):
-    assert set(_identities(monkeypatch, _hooks(config))) == {harness}
+    assert set(_identities(monkeypatch, _hooks(config))) == {(harness, "complete")}
 
 
 def test_negctl_codex_command_without_harness_has_no_identity(monkeypatch):
     # NEGCTL: a double-quoted command with no --harness must be seen and must not count as a known harness.
     planted = tomllib.loads('[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = "python3 scripts/asqav_hook.py"\n')
-    assert _identities(monkeypatch, planted["hooks"]) == ["unknown"]
+    assert _identities(monkeypatch, planted["hooks"]) == [("unknown", "incomplete")]
 
 
 def _deliver(config: str, sid: str, name: str, tool: str, **fields) -> None:
