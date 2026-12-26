@@ -135,6 +135,12 @@ FAKE_LOGIN = "someone:not-a-real-token"
         (f"https://{FAKE_LOGIN}@x@example.invalid:8443/a/b", "https://example.invalid:8443/a/b"),
         (f"ssh://{FAKE_LOGIN}@example.invalid/a/b.git", "ssh://example.invalid/a/b.git"),
         (f"https://{'x' * 300}@example.invalid/a/b.git", "https://example.invalid/a/b.git"),
+        (f"file://{FAKE_LOGIN}@h.invalid/srv/a/b.git", "file://h.invalid/srv/a/b.git"),
+        (f"file://{FAKE_LOGIN}@x@h.invalid/srv/a/b.git", "file://h.invalid/srv/a/b.git"),
+        (
+            f"https://git.invalid/redirect/https://{FAKE_LOGIN}@inner.invalid/a/b.git",
+            "https://git.invalid/redirect/https://inner.invalid/a/b.git",
+        ),
     ],
 )
 def test_repo_ref_drops_the_user_info_of_a_url(tmp_path, monkeypatch, source, url, sent):
@@ -145,18 +151,672 @@ def test_repo_ref_drops_the_user_info_of_a_url(tmp_path, monkeypatch, source, ur
 
 @pytest.mark.parametrize("source", ["origin", "env"])
 @pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        (
+            "https://example.invalid/a/b.git?token=not-a-real-token",
+            "https://example.invalid/a/b.git",
+        ),
+        (
+            "https://example.invalid/a/b.git?access_token=not-a-real-token&scope=repo",
+            "https://example.invalid/a/b.git",
+        ),
+        (
+            "https://example.invalid/a/b.git#token=not-a-real-token",
+            "https://example.invalid/a/b.git",
+        ),
+        (
+            f"https://{FAKE_LOGIN}@example.invalid/a/b.git?token=not-a-real-token#frag",
+            "https://example.invalid/a/b.git",
+        ),
+        (
+            f"ssh://{FAKE_LOGIN}@example.invalid/a/b.git?token=not-a-real-token#frag",
+            "ssh://example.invalid/a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token@example.invalid:a/b.git",
+            "example.invalid:a/b.git",
+        ),
+        (
+            f"oauth2:{FAKE_LOGIN}@example.invalid:a/b.git",
+            "example.invalid:a/b.git",
+        ),
+        (
+            "git@h.invalid:a/b.git?private_token=not-a-real-token",
+            "git@h.invalid:a/b.git",
+        ),
+        (
+            "git@h.invalid:a/b.git#token=not-a-real-token",
+            "git@h.invalid:a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token@h.invalid:a/b.git?private_token=not-a-real-token",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "h.invalid/a/b.git?token=not-a-real-token",
+            "h.invalid/a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token@not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token/not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token\\not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "https://u:not-a-real-token/not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://h.invalid?token=not-a-real-token@not-a-real-token",
+            "https://h.invalid",
+        ),
+        (
+            "https://not-a-real-token?part@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token#part@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:1234#not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:#not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:1//0gnot-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:/not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "jane@corp.invalid:not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "jane@corp.invalid:not-a-real-token@h.invalid/a/b.git",
+            "h.invalid/a/b.git",
+        ),
+        (
+            "codecommit::us-east-1://not-a-real-token@my-repo",
+            "codecommit::us-east-1://my-repo",
+        ),
+        (
+            "oauth2:not-a-real-token@h.invalid/a/b.git",
+            "h.invalid/a/b.git",
+        ),
+        (
+            "https://not-a-real-token#not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token?not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token?x=not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://first.last?x=not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:123#not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:123?not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "/srv/m/https://jane:not-a-real-token@h.invalid/a",
+            "/srv/m/https://h.invalid/a",
+        ),
+        (
+            "C:/m/https://jane:not-a-real-token@h.invalid/a",
+            "C:/m/https://h.invalid/a",
+        ),
+        (
+            "file:///srv/https://jane:not-a-real-token@h.invalid/a",
+            "file:///srv/https://h.invalid/a",
+        ),
+        (
+            "file://h.invalid?a=not-a-real-token@gitserver/a",
+            "file://gitserver/a",
+        ),
+        (
+            "h.invalid/https://jane:not-a-real-token@gitserver/a.git",
+            "h.invalid/https://gitserver/a.git",
+        ),
+        (
+            "h.invalid/https://not-a-real-token@gitserver/a.git",
+            "h.invalid/https://gitserver/a.git",
+        ),
+        (
+            "https://gitserver/https://jane:not-a-real-token@h.invalid/a",
+            "https://gitserver/https://h.invalid/a",
+        ),
+        (
+            "foo::https://jane:not-a-real-token@h.invalid/a",
+            "foo::https://h.invalid/a",
+        ),
+        (
+            "foo::https://not-a-real-token@gitserver/a",
+            "foo::https://gitserver/a",
+        ),
+        (
+            "not-a-real-token::not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "not-a-real-token@gitserver:a/b.git",
+            "gitserver:a/b.git",
+        ),
+        (
+            "not-a-real-token@h.invalid/a/b.git",
+            "h.invalid/a/b.git",
+        ),
+        (
+            "oauth2%3Anot-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "git@not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "first.last:not-a-real-token@h.invalid",
+            "h.invalid",
+        ),
+        (
+            "first.last:not-a-real-token@h.invalid/a/b.git",
+            "h.invalid/a/b.git",
+        ),
+        (
+            "first.last:not-a-real-token@gitserver:a/b.git",
+            "gitserver:a/b.git",
+        ),
+        (
+            "jane@corp.invalid:not-a-real-token@gitserver:a/b.git",
+            "gitserver:a/b.git",
+        ),
+        (
+            "//jane:not-a-real-token@h.invalid/a",
+            "//h.invalid/a",
+        ),
+        (
+            "x:/not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "https://jane:not-a-real-token@not-a-real-token/not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:not-a-real-token/not-a-real-token@not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:not-a-real-token/not-a-real-token@h.invalid/@scope/b.git",
+            "https://h.invalid/@scope/b.git",
+        ),
+        (
+            "https://jane:not-a-real-token/not-a-real-token@gitserver/a",
+            "https://gitserver/a",
+        ),
+        (
+            "https://jane:not-a-real-token://not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token/not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "file://jane:not-a-real-token/not-a-real-token@h.invalid/a",
+            "file://h.invalid/a",
+        ),
+        (
+            "oauth2:not-a-real-token@not-a-real-token:not-a-real-token@h.invalid:a/b.git",
+            "h.invalid:a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token/not-a-real-token@gitserver:a/b.git",
+            "gitserver:a/b.git",
+        ),
+        (
+            "https:\\\\jane:not-a-real-token@h.invalid\\a",
+            "h.invalid\\a",
+        ),
+        (
+            "https://h.invalid/a.git%3Ftoken=not-a-real-token",
+            "https://h.invalid/a.git",
+        ),
+        (
+            "https://h.invalid/a.git;token=not-a-real-token",
+            "https://h.invalid/a.git",
+        ),
+        (
+            "https://h.invalid?user=jane@corp.invalid&token=not-a-real-token",
+            "https://h.invalid",
+        ),
+        (
+            "https://gitserver/a/b.git?token=not-a-real-token@h.invalid/not-a-real-token",
+            "https://gitserver/a/b.git",
+        ),
+        (
+            "gitserver:a/b?user=jane@corp&token=not-a-real-token",
+            "gitserver:a/b",
+        ),
+        (
+            "git@h.invalid:a/b.git\nnot-a-real-token",
+            "git@h.invalid:a/b.git",
+        ),
+        (
+            "https://jane:not-a-real-token@192.0.2.7:8443/a@b/c.git",
+            "https://192.0.2.7:8443/a@b/c.git",
+        ),
+        (
+            "https://jane:not-a-real-token@[2001:db8::1]/a@b/c.git",
+            "https://[2001:db8::1]/a@b/c.git",
+        ),
+        (
+            "not-a-real-token@gitserver/@s/b.git",
+            "gitserver/@s/b.git",
+        ),
+        (
+            "not-a-real-token?not-a-real-token@gitserver/@s/b.git",
+            "gitserver/@s/b.git",
+        ),
+        (
+            "jane@not-a-real-token@gitserver/@s/b.git",
+            "gitserver/@s/b.git",
+        ),
+        (
+            "https://not-a-real-token://not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "foo::https://not-a-real-token://not-a-real-token@h.invalid/a",
+            "foo::https://h.invalid/a",
+        ),
+        (
+            "file://not-a-real-token://not-a-real-token@gitserver/a",
+            "file://gitserver/a",
+        ),
+        (
+            "https://first.last:not-a-real-token/x@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://gitserver?note:x/not-a-real-token@server/a",
+            "https://server/a",
+        ),
+        (
+            "https://gitserver:8443?x=a/not-a-real-token@server/a",
+            "https://gitserver:8443",
+        ),
+        (
+            "https://gitserver?u=https://not-a-real-token@h.invalid/a",
+            "https://gitserver",
+        ),
+        (
+            "https://jane@not-a-real-token://not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "not-a-real-token@[2001:db8::1]/@s/b.git",
+            "[2001:db8::1]/@s/b.git",
+        ),
+        (
+            "not-a-real-token@gitserver?x=y",
+            "gitserver",
+        ),
+        (
+            "not-a-real-token@gitserver\\a.git",
+            "gitserver\\a.git",
+        ),
+        (
+            "foo::/jane:not-a-real-token@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "https://first.last?not-a-real-token@gitserver/a",
+            "https://gitserver/a",
+        ),
+        (
+            "https://h.invalid#x=jane@corp/not-a-real-token",
+            "https://h.invalid",
+        ),
+        (
+            "https://h.invalid/a%23x=not-a-real-token",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://h.invalid/a%3Fx%3Dnot-a-real-token",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://h.invalid/a&x=not-a-real-token",
+            "https://h.invalid/a",
+        ),
+        (
+            "first.last?not-a-real-token@gitserver",
+            "gitserver",
+        ),
+        (
+            "https://first.last?name=not-a-real-token@h.invalid:8443/a",
+            "https://h.invalid:8443/a",
+        ),
+        (
+            f"https://h.invalid/{'a' * 300}",
+            f"https://h.invalid/{'a' * 238}",
+        ),
+        (
+            "https://user:123/not-a-real-token@server/a",
+            "https://server/a",
+        ),
+        (
+            "https://not-a-real-token/not-a-real-token@server/a",
+            "https://server/a",
+        ),
+        (
+            "https://first.last/not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://first.last:123/not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "first.last/not-a-real-token@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "not-a-real-token/not-a-real-token@server/a",
+            "server/a",
+        ),
+        (
+            "jane@first.last:not-a-real-token@server/a/b.git",
+            "server/a/b.git",
+        ),
+        (
+            "https://not-a-real-token://not-a-real-token://not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "foo::https://not-a-real-token/not-a-real-token@server/a",
+            "foo::https://server/a",
+        ),
+        (
+            "p.invalid/https://user:123/not-a-real-token@server/a",
+            "p.invalid/https://server/a",
+        ),
+        (
+            "first.last:not-a-real-token@server/a/b.git",
+            "server/a/b.git",
+        ),
+        (
+            "user:not-a-real-token@name.git",
+            "name.git",
+        ),
+        (
+            "x:/not-a-real-token@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token:1/not-a-real-token@server/a",
+            "https://server/a",
+        ),
+        (
+            "file://jane/not-a-real-token@server/a",
+            "file://server/a",
+        ),
+        (
+            "/srv/https://jane/not-a-real-token@server/a",
+            "/srv/https://server/a",
+        ),
+        (
+            "https://first.last/not-a-real-token@server/@scope/b.git",
+            "https://server/@scope/b.git",
+        ),
+        (
+            "not-a-real-token/not-a-real-token://not-a-real-token@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "jane:not-a-real-token/not-a-real-token://not-a-real-token@server/a",
+            "server/a",
+        ),
+        (
+            "jane:not-a-real-token/not-a-real-token?a=not-a-real-token@server/a",
+            "server/a",
+        ),
+        (
+            "not-a-real-token/not-a-real-token?a=not-a-real-token@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token/not-a-real-token?a=not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://not-a-real-token?not-a-real-token://not-a-real-token@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://jane:not-a-real-token/not-a-real-token?a=not-a-real-token@server/a",
+            "https://server/a",
+        ),
+        (
+            "jane:not-a-real-token/@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "jane:not-a-real-token/@server/a",
+            "server/a",
+        ),
+        (
+            "https://jane:not-a-real-token/@server/a",
+            "https://server/a",
+        ),
+        (
+            "https://not-a-real-token/@h.invalid/a",
+            "https://h.invalid/a",
+        ),
+        (
+            "jane_x://not-a-real-token@h.invalid/a",
+            "h.invalid/a",
+        ),
+        (
+            "h.invalid/a?x=jane@not-a-real-token/b",
+            "h.invalid/a",
+        ),
+        (
+            "https://h.invalid/a?x=jane@corp/not-a-real-token",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://h.invalid/a;x=jane@corp/not-a-real-token",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://h.invalid/a%3Fx%3Djane@corp/not-a-real-token",
+            "https://h.invalid/a",
+        ),
+        (
+            "https://h.invalid/a%23x=jane@corp/not-a-real-token",
+            "https://h.invalid/a",
+        ),
+    ],
+)
+def test_repo_ref_drops_query_fragment_and_scp_credentials(
+    tmp_path, monkeypatch, source, url, sent
+):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, url)
+    ref = asqav_hook.repo_ref(str(repo))
+    assert ref == sent
+    assert "not-a-real-token" not in ref
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+@pytest.mark.parametrize(
     "ref",
     [
         "git@example.invalid:a/b.git",
         "https://example.invalid/a/b.git",
         "https://example.invalid/@scope/b.git",
         "/srv/git/a@b/c.git",
+        "/srv/git/a?b#c.git",
+        "file:///srv/git/a/b.git",
+        "file:///srv/git/a@b/c.git",
+        "file:///srv/git/C#/repo.git",
+        "file:///srv/git/a?b#c.git",
+        "ssh://example.invalid/a/b.git",
+        "[2001:db8::1]:team@x/r.git",
+        "https://[2001:db8::1]/@scope/b.git",
+        "https://[2001:db8::1]:22/srv/r@v2.git",
+        "https://example.invalid:8443/@scope/b.git",
+        "FILE:///srv/git/a?b#c.git",
+        "https://[2001:db8::1]:8443/a@b/c.git",
+        "https://localhost/a@b.invalid/c.git",
+        "https://gitserver:8443/@scope/b.git",
+        "hg::/srv/git/a@b/c",
+        "gcrypt::git@h.invalid:a/b.git",
+        "[2001:db8::1]:team@x.y/r.git",
+        "git@gitserver:a/b.git",
+        "gitserver/@scope/b.git",
+        "git@gitserver/@scope/b.git",
+        "https://LOCALHOST/a@b.invalid/c.git",
+        "https://192.0.2.7/a@b.invalid/c.git",
+        "file:///srv/git/a@b.invalid/c.git",
+        "\\\\server\\share\\a#b.git",
+        "./a#b.git",
+        "../a#b.git",
+        ".\\a#b.git",
+        "~/a#b.git",
+        "192.0.2.7/a@b/c.git",
+        "localhost/a@b/c.git",
+        "git@192.0.2.7:a@b/c.git",
+        "https://localhost:8443/a@b/c.git",
+        "git@h.invalid:a/@scope/b.git",
+        "h.invalid/@x.y/b.git",
+        "https://h.invalid/@x.y/b.git",
+        "https://gitserver/@scope.git",
+        "file://gitserver/a?b#c.git",
     ],
 )
 def test_negctl_repo_ref_without_user_info_is_sent_unchanged(tmp_path, monkeypatch, source, ref):
     repo = git_repo(tmp_path)
     _name_repo(monkeypatch, repo, source, ref)
     assert asqav_hook.repo_ref(str(repo)) == ref
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+def test_ssh_ref_still_drops_query_fragment_as_token_carriers(tmp_path, monkeypatch, source):
+    # Decision: git takes "?" and "#" in an ssh:// path as path characters, but
+    # a token pasted there would be sent, so ssh:// loses them; file:// keeps them.
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, "ssh://git@h.invalid/srv/C#/repo.git")
+    assert asqav_hook.repo_ref(str(repo)) == "ssh://h.invalid/srv/C"
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+@pytest.mark.parametrize(
+    ("ref", "sent"),
+    [
+        ("h.invalid:team@x.y/repo.git", "x.y/repo.git"),
+        ("h.invalid:team@x:y/repo.git", "x:y/repo.git"),
+        ("gitserver:team@x/repo.git", "x/repo.git"),
+        ("gitserver:8443/@scope/b.git", "scope/b.git"),
+        ("jane@h.invalid:a/b.git", "h.invalid:a/b.git"),
+        ("https://gitserver/a@x.y/c.git", "https://x.y/c.git"),
+        ("C#/repo.git", "C"),
+        ("codecommit::us-east-1://profile@repo", "codecommit::us-east-1://repo"),
+        ("h.invalid:team@x/repo.git", "x/repo.git"),
+        ("h.invalid:repo@v2.git", "v2.git"),
+        ("git@h.invalid:a@b/c.git", "b/c.git"),
+        ("https://example.invalid/a@b/c.git", "https://b/c.git"),
+        ("https://example.invalid:8443/srv/r@v2.git", "https://v2.git"),
+        ("C:/srv/git/repo@v2.git", "v2.git"),
+        ("hg::https://h.invalid/a@b/c", "hg::https://b/c"),
+        ("https://gitserver/a@b/c.git", "https://b/c.git"),
+        ("https://gitserver/a@v2.0/c.git", "https://v2.0/c.git"),
+        ("https://gitserver/a@v2.git", "https://v2.git"),
+        ("gitserver:team/repo@v2.git", "v2.git"),
+        ("h.invalid:team@v2.0/repo.git", "v2.0/repo.git"),
+        ("h.invalid/a@b.invalid/c.git", "b.invalid/c.git"),
+        ("pkgs/lib@2/c.git", "2/c.git"),
+        ("C:\\srv\\a@b\\r.git", "b\\r.git"),
+        ("https://https://h.invalid/a@v2/b.git", "https://https://v2/b.git"),
+        ("https://h.invalid./a@b.invalid/c.git", "https://b.invalid/c.git"),
+        ("https://h.invalid/a//b@v2/c.git", "https://v2/c.git"),
+        ("gitserver:team@/repo.git", "/repo.git"),
+        ("gitserver:team@:x/repo.git", ":x/repo.git"),
+        ("gitserver:team@@/repo.git", "/repo.git"),
+    ],
+)
+def test_ambiguous_ref_loses_what_could_be_a_credential(tmp_path, monkeypatch, source, ref, sent):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, ref)
+    assert asqav_hook.repo_ref(str(repo)) == sent
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+@pytest.mark.parametrize(
+    ("ref", "sent"),
+    [
+        ("https://TOKEN/@server/a", "https://TOKEN/@server/a"),
+        ("https://user:123/@server/a", "https://user:123/@server/a"),
+        ("TOKEN/@server/a", "TOKEN/@server/a"),
+        ("first.last:TOKEN/@server/a", "first.last:TOKEN/@server/a"),
+        ("foo::https://TOKEN/@server/a", "foo::https://TOKEN/@server/a"),
+        ("https://first.last?name=TOKEN@server/a", "https://first.last"),
+        ("https://TOKEN/TOKEN?name=TOKEN@server/a", "https://TOKEN/TOKEN"),
+        ("https://first.last/TOKEN?name=TOKEN@h.invalid/a", "https://first.last/TOKEN"),
+        ("TOKEN://TOKEN@h.invalid/a", "TOKEN://h.invalid/a"),
+        ("https://TOKEN/TOKEN://TOKEN@h.invalid/a", "https://TOKEN/TOKEN://h.invalid/a"),
+        ("/TOKEN@h.invalid/a", "/TOKEN@h.invalid/a"),
+    ],
+)
+def test_documented_ref_that_reads_as_a_clean_one_is_still_sent(
+    tmp_path, monkeypatch, source, ref, sent
+):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, ref)
+    assert asqav_hook.repo_ref(str(repo)) == sent
+
+
+def test_env_ref_with_leading_space_loses_its_user_info(tmp_path, monkeypatch):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, "env", f"  https://{FAKE_LOGIN}@h.invalid/a/b.git")
+    assert asqav_hook.repo_ref(str(repo)) == "  https://h.invalid/a/b.git"
+
+
+@pytest.mark.parametrize("source", ["origin", "env"])
+@pytest.mark.parametrize("ref", ["?token=not-a-real-token", "jane:not-a-real-token@?x=y"])
+def test_ref_without_host_or_path_names_no_repository(tmp_path, monkeypatch, source, ref):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, source, ref)
+    assert asqav_hook.repo_ref(str(repo)) is None
 
 
 def _name_repo(monkeypatch, repo, source: str, ref: str) -> None:
@@ -178,6 +838,75 @@ def test_read_only_turn_signs_no_origin_token(tmp_path, monkeypatch):
     asqav_hook.handle_stop(dict(event, hook_event_name="Stop"))
     assert bodies[sid]["change_class"] == "read"
     assert bodies[sid]["repo_ref"] == "https://example.invalid/a/b.git"
+    assert "not-a-real-token" not in json.dumps(bodies[sid])
+
+
+@pytest.mark.parametrize(
+    ("origin", "sent"),
+    [
+        (
+            "https://example.invalid/a/b.git?token=not-a-real-token",
+            "https://example.invalid/a/b.git",
+        ),
+        (
+            "https://example.invalid/a/b.git#token=not-a-real-token",
+            "https://example.invalid/a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token@example.invalid:a/b.git",
+            "example.invalid:a/b.git",
+        ),
+        (
+            "oauth2:not-a-real-token@not-a-real-token@example.invalid:a/b.git",
+            "example.invalid:a/b.git",
+        ),
+        (
+            "https://u:not-a-real-token/not-a-real-token@example.invalid/a",
+            "https://example.invalid/a",
+        ),
+        (
+            "https://not-a-real-token?part@example.invalid/a",
+            "https://example.invalid/a",
+        ),
+        (
+            "https://jane:1//0gnot-a-real-token@example.invalid/a",
+            "https://example.invalid/a",
+        ),
+        (
+            "jane@corp.invalid:not-a-real-token@example.invalid:a/b.git",
+            "example.invalid:a/b.git",
+        ),
+        (
+            "codecommit::us-east-1://not-a-real-token@my-repo",
+            "codecommit::us-east-1://my-repo",
+        ),
+        (
+            "https://not-a-real-token#not-a-real-token@example.invalid/a",
+            "https://example.invalid/a",
+        ),
+        (
+            "/srv/m/https://jane:not-a-real-token@example.invalid/a",
+            "/srv/m/https://example.invalid/a",
+        ),
+        (
+            "first.last:not-a-real-token@example.invalid",
+            "example.invalid",
+        ),
+    ],
+)
+def test_read_only_turn_signs_no_origin_query_fragment_or_scp_token(
+    tmp_path, monkeypatch, origin, sent
+):
+    repo = git_repo(tmp_path)
+    _name_repo(monkeypatch, repo, "origin", origin)
+    sid = "sess-read-only-origin-2"
+    event = {"session_id": sid, "tool_name": "Read", "cwd": str(repo), "tool_input": {}}
+    for name in ("PreToolUse", "PostToolUse"):
+        assert run_hook(dict(event, hook_event_name=name)).returncode == 0
+    bodies = mock_signing(monkeypatch, "--harness", "claude-code")
+    asqav_hook.handle_stop(dict(event, hook_event_name="Stop"))
+    assert bodies[sid]["change_class"] == "read"
+    assert bodies[sid]["repo_ref"] == sent
     assert "not-a-real-token" not in json.dumps(bodies[sid])
 
 

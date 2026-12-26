@@ -35,8 +35,35 @@ whether the delivered events are free of gaps, never that coverage is complete.
 Privacy: the buffer stores SHA-256 hashes, file paths, and the first token of
 Bash commands (the program name). It never stores file contents, full command
 lines, or command output, so secrets in either never leave the machine. The
-receipt names the repository by its origin URL (or ``ASQAV_REPO_REF``) with any
-user name, password or token removed from the URL.
+receipt names the repository by its origin URL (or ``ASQAV_REPO_REF``) without
+credentials. Removed are URL user info (also nested in a path, and with a raw
+``/``, ``?``, ``#`` or ``@`` in it), every scp-like or scheme-less user info but a
+plain ``git@`` (``jane@host:a/b.git`` loses ``jane``, because a bare token there
+looks the same as a name), and the query string and fragment (also from
+``ssh://`` and relative paths, so ``C#/repo.git`` becomes ``C``). Local paths and
+``file:///`` paths keep ``?``, ``#`` and ``@``.
+
+A password with a raw ``/`` looks the same as a path with an ``@`` in it, so all
+text up to the last ``@`` that does not open a folder name is dropped, from clean
+refs too: ``https://host.name/lib@1.2/b.git`` becomes ``https://1.2/b.git``,
+``host:team/repo@v2.git`` becomes ``v2.git`` and ``C:/src/a@b/c.git`` becomes
+``b/c.git``. The path is kept behind an IP address or localhost, which is no user
+name. A folder such as ``@scope`` is kept, unless a dotted name follows its ``@``
+or ``server:`` without a scheme stands in front: ``server:8443/@scope/b.git``
+becomes ``scope/b.git``. Still sent, also inside another URL or path, because a
+clean ref looks the same:
+
+- ``https://TOKEN/@server/a``, ``https://user:123/@server/a``,
+  ``TOKEN/@server/a`` and ``first.last:TOKEN/@server/a``, where the server is not
+  a dotted name (reads as a host and an ``@server`` folder);
+- ``https://first.last?name=TOKEN@server/a``: ``first.last`` (reads as the host);
+- ``https://TOKEN/TOKEN?name=TOKEN@server/a``, and before any host when the first
+  one is a dotted name: the text before the ``?`` (reads as a path and its query);
+- ``TOKEN://TOKEN@host/a``: the first one (reads as a scheme);
+- ``https://TOKEN/TOKEN://TOKEN@host/a``: the first two (read as the host and
+  scheme of a nested URL);
+- ``/TOKEN@host/a`` (reads as a local path) and a token that is itself a host or
+  part of a path.
 
 FAIL OPEN: this hook is evidence, not a gate. Any failure (no API key, API
 down, malformed input) prints a one-line warning and exits 0 so the Claude
@@ -74,8 +101,38 @@ HARNESSES = {
     "codex": {"tool": "codex", "attestation_source": "codex-hooks"},
 }
 UNKNOWN_HARNESS = {"tool": "unknown", "attestation_source": "unknown-hooks"}
-# User name, password or token in front of a URL's host.
-URL_USER_INFO_RE = re.compile(r"://[^/]*@")
+# IP address or localhost.
+ADDRESS = r"(?:\[[\w:.%]*\]|(?i:localhost)|\d+(?:\.\d+){3})"
+# Address or dotted name (last label not a number).
+NAMED_HOST = rf"(?:{ADDRESS}|(?:[\w-]+\.)+[^\W\d][\w-]*\.?)"
+# What follows a host; a last "name.git" is a repository, not a host.
+NAMED_HOST_RE = re.compile(NAMED_HOST + r"(?:[/:?#\\]|\Z(?<!\.git))")
+NAMED_HOST_PATH_RE = re.compile(NAMED_HOST + r"[/:]")
+URL_AUTHORITY_RE = re.compile(NAMED_HOST + r"(?::\d*)?(?=[?#]|\Z)")
+URL_ADDRESS_RE = re.compile(ADDRESS + r"(?::\d*)?(?=[/?#]|\Z)")
+SCP_ADDRESS_RE = re.compile(ADDRESS + r"[/:]")
+SCHEMELESS_HOST_RE = re.compile(NAMED_HOST + "/")
+NAMED_SCP_HOST_RE = re.compile(NAMED_HOST + ":")
+NOT_A_PORT_RE = re.compile(r"[^?#:]*:(?!\d*(?:[?#]|\Z))")
+# Up to the last "@" that does not open a folder name such as "@scope".
+USER_INFO_RE = re.compile(r".*[^/]@", re.S)
+# "https://name://user@host": the name reads as a scheme, but can be a token.
+USER_BEFORE_URL_RE = re.compile(r"(?:(?:[^/?#]|[?#](?![\w.-]+=))+://)+(?=[^/]*@)")
+URL_START_RE = re.compile(r"(?:\A|:)//")
+URL_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
+# Git remote helper (codecommit::, gcrypt::) before a URL, git@ or a path.
+REMOTE_HELPER_RE = re.compile(
+    r"[A-Za-z][\w+.-]*::(?=[A-Za-z][\w+.-]*://|git@|[./~][^:]*\Z)"
+)
+LOCAL_PATH_RE = re.compile(r"[/\\]|\.\.?[/\\]|~/|[A-Za-z]:[/\\][^:@]*(?:\Z|://)")
+QUERY_PARAM_RE = re.compile(r"[?#][\w.-]+=")
+QUERY_START = r"[\r\n]|(?:[?#;&]|%3[Ff]|%23)[\w.-]*(?:=|%3[Dd])"
+QUERY_START_RE = re.compile(QUERY_START)
+QUERY_CHAR_RE = re.compile(r"[?#&\r\n]")
+# Where the path of a ref ends: at a nested URL or a query.
+PATH_END_RE = re.compile("://|" + QUERY_START)
+REPO_BEFORE_QUERY_RE = re.compile(r"/[^/?#]+\.git(?=[?#])")
+QUERY_RE = re.compile(r"[?#\r\n]|(?:%3[Ff]|%23|[;&])[\w.-]*(?:=|%3[Dd])")
 # The api.asqav.com edge rejects bare Python-urllib UAs (Cloudflare error
 # 1010), so identify with a real product token like the asqav SDK does.
 USER_AGENT = f"asqav-claude-code/{__version__} (+https://www.asqav.com)"
@@ -240,12 +297,108 @@ def git_head(cwd: str) -> str | None:
     return _git(cwd, "rev-parse", "HEAD")
 
 
+def _end_before(stop_re: re.Pattern[str], text: str, pos: int = 0) -> int:
+    stop = stop_re.search(text, pos)
+    return stop.start() if stop else len(text)
+
+
+def _drop_user_info(text: str, end: int) -> str:
+    user = USER_INFO_RE.match(text, 0, end)
+    return text[user.end():] if user else text
+
+
+def _after_named_at(text: str) -> int:
+    """Index after the last "@" that a named host follows, or 0."""
+    at = text.rfind("@")
+    while at != -1 and not NAMED_HOST_RE.match(text, at + 1):
+        at = text.rfind("@", 0, at)
+    return at + 1
+
+
+def _strip_authority(rest: str, *, has_query: bool) -> str:
+    """Drop the user info at the start of what follows "//" in a URL."""
+    user = USER_BEFORE_URL_RE.match(rest)
+    if user:
+        rest = rest[user.end():]
+    head = rest.split("/", 1)[0]
+    if not head:
+        return rest
+    host = URL_AUTHORITY_RE.match(head)
+    at = head.rfind("@")
+    if host and has_query and QUERY_PARAM_RE.match(head, host.end()):
+        if not NAMED_HOST_PATH_RE.match(rest, at + 1):
+            return rest
+    rest = rest[at + 1:]
+    if URL_ADDRESS_RE.match(rest):
+        return rest
+    password = NOT_A_PORT_RE.match(rest.split("/", 1)[0])
+    rest = _drop_user_info(rest, len(rest) if password else _end_before(PATH_END_RE, rest))
+    head = rest.split("/", 1)[0]
+    if URL_AUTHORITY_RE.match(head):
+        return rest
+    start = _after_named_at(rest.split("://", 1)[0])
+    if not start and NOT_A_PORT_RE.match(head):
+        start = rest.rfind("@") + 1
+    return rest[start:]
+
+
+def _strip_urls(text: str, *, has_query: bool) -> str:
+    """Drop the user info of every URL in text, nested ones included."""
+    url = URL_START_RE.search(text)
+    while url:
+        start = url.end()
+        text = text[:start] + _strip_authority(text[start:], has_query=has_query)
+        url = URL_START_RE.search(text, start)
+    return text
+
+
+def _strip_scp_user_info(ref: str) -> str:
+    """Drop every scp-like or scheme-less user info but a plain "git@"."""
+    body = ref.removeprefix("git@")
+    if SCP_ADDRESS_RE.match(body):
+        return ref
+    user = USER_BEFORE_URL_RE.match(body)
+    rest = body[user.end():] if user else body
+    head = rest.split("/", 1)[0]
+    stop = PATH_END_RE if SCHEMELESS_HOST_RE.match(rest) else QUERY_START_RE
+    end = _end_before(stop, rest, len(head))
+    if ":" in head and not QUERY_CHAR_RE.search(rest, rest.rfind("@") + 1):
+        end = len(rest)
+    rest = _drop_user_info(rest, end)
+    if not (SCHEMELESS_HOST_RE.match(body) or SCP_ADDRESS_RE.match(rest)):
+        start = _after_named_at(rest)
+        if not start and not NAMED_SCP_HOST_RE.match(rest):
+            at = rest.rfind("@", 0, _end_before(PATH_END_RE, rest))
+            if ":" in rest[: at + 1]:
+                start = at + 1
+        rest = rest[start:]
+    return ref if rest == body else rest
+
+
+def sanitize_repo_ref(ref: str) -> str:
+    """Strip the credentials the module docstring names from a git remote."""
+    body = ref.lstrip()
+    helper = REMOTE_HELPER_RE.match(body)
+    if helper:
+        body = body[helper.end():]
+    prefix = ref[: len(ref) - len(body)]
+    scheme = URL_SCHEME_RE.match(body)
+    if LOCAL_PATH_RE.match(body) or (scheme and scheme.group(1).lower() == "file"):
+        return prefix + _strip_urls(body, has_query=False)
+    repo = REPO_BEFORE_QUERY_RE.search(body)
+    if repo:
+        body = body[: repo.end()]
+    if not scheme:
+        body = _strip_scp_user_info(body)
+    return prefix + QUERY_RE.split(_strip_urls(body, has_query=True), maxsplit=1)[0]
+
+
 def repo_ref(cwd: str) -> str | None:
-    """The repository the receipt names, without the user info of a URL."""
+    """The repository the receipt names, without any credential in it."""
     ref = os.environ.get("ASQAV_REPO_REF") or _git(cwd, "remote", "get-url", "origin")
     if not ref:
         ref = _git(cwd, "rev-parse", "--show-toplevel")
-    return URL_USER_INFO_RE.sub("://", ref)[:256] if ref else None
+    return sanitize_repo_ref(ref)[:256] or None if ref else None
 
 
 def _harness_claims() -> list[str]:
